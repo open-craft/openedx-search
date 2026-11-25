@@ -11,6 +11,8 @@ from openedx_search.adapters import (
     FilterTerm,
     RebuildTarget,
     SearchCredential,
+    SearchQuery,
+    SearchResult,
     WriteReceipt,
 )
 from openedx_search.api import (
@@ -24,6 +26,7 @@ from openedx_search.api import (
     mint_credential,
     rebuild,
     reconcile,
+    search,
     upsert,
 )
 from openedx_search.config import get_rebuild_cache
@@ -449,3 +452,27 @@ def test_reconcile_unknown_use_case():
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
         reconcile("missing")
+
+
+def test_search_delegates_the_query_to_the_adapter(fake_adapter):
+    """The typed query reaches the adapter unchanged and its result is returned."""
+    query = SearchQuery(text="hello", limit=5)
+
+    result = search("simple", query)
+
+    assert fake_adapter.calls == [("search", query)]
+    assert result == SearchResult(documents=(), total=0)
+
+
+def test_search_requires_a_typed_query(fake_adapter):
+    """A raw mapping is not a query, so nothing reaches the adapter."""
+    with pytest.raises(ValueError, match="SearchQuery"):
+        search("simple", {"text": "hello"})
+
+    assert fake_adapter.calls == []
+
+
+def test_search_unknown_use_case():
+    """The registration must exist before an adapter is resolved."""
+    with pytest.raises(UseCaseNotRegistered):
+        search("missing", SearchQuery())
