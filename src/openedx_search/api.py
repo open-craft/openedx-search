@@ -33,7 +33,7 @@ from .adapters import (
 )
 from .config import REBUILD_LEASE_SECONDS, get_backend_config, get_rebuild_cache, get_rebuild_window
 from .documents import DocumentError, validate_documents
-from .registry import get_registration, iter_registrations
+from .registry import UseCaseRegistration, get_registration, iter_registrations
 from .schema import document_id_from_key, validate_document_id
 
 __all__ = [
@@ -214,6 +214,34 @@ def _normalize_primary_keys(
     return tuple(validate_document_id(key) for key in keys)
 
 
+def _check_filter_fields(
+    registration: UseCaseRegistration,
+    expression: FilterExpression | None,
+) -> None:
+    """
+    Reject filter terms the registration's schema cannot filter.
+
+    ``id`` is always filterable because the adapters make it so. Every other
+    field must be declared and carry the ``filterable`` capability; a nested
+    field is checked by its declared name, such as ``tags.level0``.
+    """
+    if not expression:
+        return
+    for group in expression:
+        for term in group.terms:
+            if term.field == "id":
+                continue
+            try:
+                field = registration.schema.field(term.field)
+            except KeyError:
+                raise ValueError(
+                    f"filter field {term.field!r} is not declared in schema "
+                    f"{registration.schema.name!r}"
+                ) from None
+            if not field.capabilities.filterable:
+                raise ValueError(f"filter field {term.field!r} is not declared filterable")
+
+
 def delete(
     use_case: str,
     primary_keys: PrimaryKey | Sequence[PrimaryKey] | None = None,
@@ -229,9 +257,10 @@ def delete(
     filter expression used by search, never a raw engine string.
 
     Exactly one of ``primary_keys`` and ``filter`` is required, and neither may
-    be empty, so a bare call cannot empty an index. During a same-version
-    reindex the delete is also submitted to the target; a target with a
-    different version raises ``SchemaVersionMismatch``.
+    be empty, so a bare call cannot empty an index. Every filter field must be
+    declared and filterable in the registration's schema; ``id`` is always
+    allowed. During a same-version reindex the delete is also submitted to the
+    target; a target with a different version raises ``SchemaVersionMismatch``.
     """
     registration = get_registration(use_case)
     keys = _normalize_primary_keys(primary_keys)
@@ -243,6 +272,7 @@ def delete(
     if (keys is None) == (expression is None):
         raise ValueError("exactly one of primary_keys and filter is required")
     adapter = get_adapter(registration)
+    _check_filter_fields(registration, expression)
     target = _current_target(use_case, registration.schema.version)
     receipt = adapter.delete(primary_keys=keys, filter=expression)
     if target is not None:
@@ -387,16 +417,19 @@ def search(use_case: str, query: SearchQuery) -> SearchResult:
     Run one query through the adapter for the use case's backend.
 
     ``query`` is a :class:`SearchQuery`: the text, one page and the exact
-    filters. This is for maintenance and conformance, not the frontend search
-    path. The browser queries the engine directly with a scoped credential, so
-    this does not proxy the frontend's searches. Nothing is created or
-    configured, so the index must already exist under its logical name. Whether
-    ``total`` is exact is the engine's property, reported in
-    ``SearchResult.total_is_exact``.
+    filters. Every filter field must be declared and filterable in the
+    registration's schema; ``id`` is always allowed. This is for maintenance
+    and conformance, not the frontend search path. The browser queries the
+    engine directly with a scoped credential, so this does not proxy the
+    frontend's searches. Nothing is created or configured, so the index must
+    already exist under its logical name, and an adapter may reject a page its
+    engine cannot return in full. Whether ``total`` is exact is the engine's
+    property, reported in ``SearchResult.total_is_exact``.
     """
     if not isinstance(query, SearchQuery):
         raise ValueError("query must be a SearchQuery")
     registration = get_registration(use_case)
+    _check_filter_fields(registration, query.filters)
     return get_adapter(registration).search(query)
 
 
