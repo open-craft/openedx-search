@@ -251,10 +251,11 @@ class SearchQuery:
     rejects a page its engine cannot return in full, so an engine cap never
     silently truncates a page.
 
-    A term with one value is an exact match (``id = x``); a term with several
-    values is an IN list (``id IN [x, y, z]``). Whether ``total`` is exact is an
-    engine property, reported in ``SearchResult.total_is_exact``, never assumed
-    from a successful request.
+    A term with one value is an equality match, rendered as a one-element IN
+    list (``id IN [x]``). A term with several values is an IN list
+    (``id IN [x, y, z]``). Whether ``total`` is exact is an engine property,
+    reported in ``SearchResult.total_is_exact``. It is never assumed from a
+    successful request.
     """
 
     text: str = ""
