@@ -296,10 +296,16 @@ result.
        students. The selection is per user and cannot be a static field, so
        ``library_content`` subtrees are not indexed for learners in version 1.
    * - ``ContentTypeGateTransformer``
-     - The search feature flag is limited to verified learners and staff, who
-       pass the gate. If the flag is ever opened to audit learners, the gate
-       becomes a credential field or gated blocks stop being indexed; it is
-       not silently ignored.
+     - The gate is a user partition. The index carries the enrollment-mode
+       group and the credential carries the learner's mode, so a verified-only
+       block is filtered like any partition. Search is not verified-only by
+       default: ``ENABLE_COURSEWARE_SEARCH_VERIFIED_ENROLLMENT_REQUIRED``
+       defaults to false, and the inclusion date or the waffle flag enables it
+       for audit learners. Today's post-filter keeps gated blocks for the
+       access-denied message; the new model hides them from search unless the
+       product chooses a visible-with-message result. The builder adds the
+       gate's partition value even when the block has no ``group_access`` for
+       it.
    * - ``OverrideDataTransformer``
      - When the individual-student override provider is configured, per-user
        field overrides are not represented. The block is searchable under its
@@ -426,6 +432,10 @@ Consequences
   is a functional regression from today's post-filter, where some of them
   appear for the students who can see them. It is accepted for version 1 and
   recorded as follow-up work.
+* **Gated content is hidden from search.** The content-type gate is a
+  partition, so a learner without the gate does not see gated blocks in search.
+  Today's post-filter keeps them for the access-denied message; the change is
+  deliberate but is a product choice.
 * **The credential API needs a range term.** ``start_date <= now`` is not an
   exact match. The ``CredentialScope``/``FilterTerm`` extension is a
   prerequisite for this surface, not an optional refinement.
@@ -449,10 +459,11 @@ Consequences
 Open Questions
 **************
 
-* **Content-type gate.** Today the MFE search flag is limited to verified
-  learners and staff, so the gate and the search audience coincide. If the flag
-  is opened to audit learners, the gate must become a credential field or the
-  gated blocks must stop being indexed. Which one is a product decision.
+* **Gated blocks in search.** The content gate is a partition and is enforced
+  by the credential, so gated blocks are hidden from search. Today's
+  post-filter keeps them for the access-denied message and search returns
+  them. Whether the new search should show them with that message or hide them
+  is a product decision.
 * **Randomized library content.** Version 1 omits it. A future credential could
   carry the selected block IDs for the user (or some kind of "access_id", see
   below), at the cost of token size and a per-user computation. It is not in this
@@ -524,6 +535,10 @@ References
   https://github.com/openedx/openedx-platform/blob/master/lms/djangoapps/course_blocks/transformers/start_date.py
 * ``xmodule/course_metadata_utils.py``, the LMS default start date -
   https://github.com/openedx/openedx-platform/blob/master/xmodule/course_metadata_utils.py
+* ``lms/djangoapps/courseware/views/views.py``, the search enablement view -
+  https://github.com/openedx/openedx-platform/blob/master/lms/djangoapps/courseware/views/views.py
+* ``lms/envs/common.py``, the verified-only search setting -
+  https://github.com/openedx/openedx-platform/blob/master/lms/envs/common.py
 * ``cms/djangoapps/contentstore/course_group_config.py``, the direct-only group
   usage info -
   https://github.com/openedx/openedx-platform/blob/master/cms/djangoapps/contentstore/course_group_config.py
