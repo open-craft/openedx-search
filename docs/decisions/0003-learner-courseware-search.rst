@@ -192,9 +192,10 @@ same set the current indexer writes. The schema is version 1:
        The old index kept names only; the keys cost little and let the
        frontend build links without a second lookup.
    * - ``start_date``
-     - The release date used by the credential filter. A block without its
-       own start inherits the course start; a course without a start uses the
-       epoch, so "released" is the default.
+     - The effective release date the LMS ``StartDateTransformer`` computes:
+       the merged start (``max`` along the ancestor chain, ``min`` across
+       parents), not the block's own ``start``. A course with no start uses
+       ``DEFAULT_START_DATE`` (2040-01-01), so it is not released by default.
    * - ``content_groups``
      - The effective access per non-random partition, as
        ``<partition_id>:<group_id>`` values, with
@@ -277,10 +278,11 @@ result.
    * - Access transformer
      - Learner search handling
    * - ``StartDateTransformer``
-     - ``start_date <= now`` in the credential. A per-user date override
-       (``DateOverrideTransformer``) is not represented; the block becomes
-       searchable at its standard date, which is a false negative, not a
-       leak.
+     - ``start_date <= now`` in the credential, with ``start_date`` the merged
+       start (``max`` ancestors, ``min`` parents, default 2040-01-01). A
+       per-user date override (``DateOverrideTransformer``) is not represented;
+       the block becomes searchable at its standard merged date, which is a
+       false negative, not a leak.
    * - ``UserPartitionTransformer``
      - ``content_groups`` as namespaced ``partition:group`` values; the
        credential has one term per partition, ANDed, and the index value is the
@@ -360,6 +362,10 @@ library documents:
   ``GroupConfiguration``'s direct-only usage info. It writes one
   ``<partition_id>:<group_id>`` value per partition, ``<partition_id>:public``
   when unrestricted, and does not index a block whose intersection is empty.
+* It writes the effective release date the ``StartDateTransformer`` merges
+  (``max`` along ancestors, ``min`` across parents), with
+  ``DEFAULT_START_DATE`` when the course has no start. It is not the block's
+  own ``start``.
 * It submits bounded batches with ``openedx_search.api.upsert``, deletes
   removed blocks with ``delete``, and confirms writes with ``check_write`` from
   the indexing worker.
@@ -513,6 +519,11 @@ References
 * ``lms/djangoapps/course_blocks/transformers/user_partitions.py``, the
   per-partition access intersection -
   https://github.com/openedx/openedx-platform/blob/master/lms/djangoapps/course_blocks/transformers/user_partitions.py
+* ``lms/djangoapps/course_blocks/transformers/start_date.py``, the merged start
+  date -
+  https://github.com/openedx/openedx-platform/blob/master/lms/djangoapps/course_blocks/transformers/start_date.py
+* ``xmodule/course_metadata_utils.py``, the LMS default start date -
+  https://github.com/openedx/openedx-platform/blob/master/xmodule/course_metadata_utils.py
 * ``cms/djangoapps/contentstore/course_group_config.py``, the direct-only group
   usage info -
   https://github.com/openedx/openedx-platform/blob/master/cms/djangoapps/contentstore/course_group_config.py
