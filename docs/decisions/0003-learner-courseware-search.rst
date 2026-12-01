@@ -196,9 +196,13 @@ same set the current indexer writes. The schema is version 1:
        own start inherits the course start; a course without a start uses the
        epoch, so "released" is the default.
    * - ``content_groups``
-     - The groups that may see the block. ``["public"]`` means every enrolled
-       learner; otherwise it contains the cohort and group-partition IDs from
-       ``GroupConfiguration``.
+     - The effective access per non-random partition, as
+       ``<partition_id>:<group_id>`` values, with
+       ``<partition_id>:public`` when the block is unrestricted in that
+       partition. The value is the intersection of the block's and its
+       ancestors' ``group_access``; an empty intersection means the block is
+       not indexed. Namespacing keeps group IDs from colliding across
+       partitions.
 
 Not modelled: ``org`` and site filters (the course key already scopes the
 query), ``access_id`` (learner access is enrollment, not a restricted tenant),
@@ -217,8 +221,15 @@ index, and a tenant token that embeds this filter:
 .. code-block:: text
 
    course IN ["course-v1:edX+DemoX+2026"]
-   AND content_groups IN ["public", "cohort-a", "group-3"]
+   AND content_groups IN ["cohort:public", "cohort:cohort-a"]
+   AND content_groups IN ["enrollment:public", "enrollment:audit"]
    AND start_date <= 1798761600
+
+Each ``content_groups`` line is one non-random partition, and the lines are
+ANDed. A learner must match one value in every partition, which is the
+platform's rule; a single flat ``IN`` would be an OR across partitions. The
+LMS computes the learner's group per partition and sends one term per
+partition, with only ``public`` when the learner has no group there.
 
 The timestamp is the mint time, not the token's expiry. It hides blocks whose
 release date is still in the future, so the credential never shows content
@@ -237,7 +248,7 @@ The MFE is scoped to one course, so one credential per course is enough. A
 credential covering several courses would carry enrollment and group facts the
 page does not need, and would widen what a leaked token can reach.
 
-Staff credentials omit the ``content_groups`` term, so staff can search every
+Staff credentials omit the ``content_groups`` terms, so staff can search every
 published block in the course. Drafts remain Studio's business and are not in
 this index.
 
@@ -271,8 +282,10 @@ result.
        searchable at its standard date, which is a false negative, not a
        leak.
    * - ``UserPartitionTransformer``
-     - ``content_groups``; the credential carries the user's cohort and group
-       IDs. This is the rule the filter exists for.
+     - ``content_groups`` as namespaced ``partition:group`` values; the
+       credential has one term per partition, ANDed, and the index value is the
+       intersection with the ancestors. A restriction on a parent applies to
+       its children.
    * - ``VisibilityTransformer``
      - Blocks hidden from learners (``visible_to_staff_only`` and similar)
        are not indexed.
@@ -298,9 +311,10 @@ result.
 The LMS remains the authority for enrollment and course access at mint time.
 The engine is the authority for the expressible per-block rules in the filter.
 A bug on either side can expose content, so the indexing and minting code need
-tests that assert isolation: a token carrying group A must not return a block
-that only group B may see, and a missing ``content_groups`` value must fail
-closed rather than default to public.
+tests that assert isolation: a token carrying cohort A must not return a block
+restricted to cohort B, a cohort-A audit learner must not see a block that is
+cohort A **and** verified, a restriction on a parent must apply to its
+children, and an empty per-partition intersection must not be indexed.
 
 This answers ADR 0001's second question. The complex rules are not pushed into
 the engine wholesale; they are reduced to the three fields the filter can
@@ -340,9 +354,12 @@ library documents:
 * On publish and on a full reindex, it walks the published branch of the
   modulestore and builds the learner documents from the same
   ``index_dictionary`` output and breadcrumb walk as the Studio documents.
-* It computes ``content_groups`` from ``GroupConfiguration`` and the split-test
-  and group-partition usage, writes ``["public"]`` when a block is unrestricted,
-  and writes the release date or its default.
+* It computes the effective access per non-random partition by intersecting the
+  block's ``group_access`` with its ancestors', the way
+  ``UserPartitionTransformer`` does, rather than reading
+  ``GroupConfiguration``'s direct-only usage info. It writes one
+  ``<partition_id>:<group_id>`` value per partition, ``<partition_id>:public``
+  when unrestricted, and does not index a block whose intersection is empty.
 * It submits bounded batches with ``openedx_search.api.upsert``, deletes
   removed blocks with ``delete``, and confirms writes with ``check_write`` from
   the indexing worker.
@@ -397,15 +414,18 @@ Consequences
   price of not exposing drafts, not scanning authoring content and not tying
   the two schemas' versions together.
 * **Fail-closed content is not searchable.** Randomized library content,
-  per-user overrides and hidden blocks are navigable but absent from search.
-  This is a functional regression from today's post-filter, where some of them
+  blocks whose per-partition intersection is empty, per-user overrides and
+  hidden blocks are navigable but absent from search. Blocks restricted by
+  several partitions are supported by the ANDed terms, not failed closed. This
+  is a functional regression from today's post-filter, where some of them
   appear for the students who can see them. It is accepted for version 1 and
   recorded as follow-up work.
 * **The credential API needs a range term.** ``start_date <= now`` is not an
   exact match. The ``CredentialScope``/``FilterTerm`` extension is a
   prerequisite for this surface, not an optional refinement.
 * **Authorization moves into two places.** The LMS checks enrollment and course
-  access at mint time; the index fields enforce the per-block rules. Tests must
+  access at mint time; the index fields enforce the per-block rules, with the
+  effective ancestor-merged access and one ANDed term per partition. Tests must
   cover the negative cases, because an indexing or minting bug is a data
   exposure, not a bad result.
 * **No LMS query path.** The Learning MFE calls the engine, so the LMS no
@@ -438,6 +458,10 @@ Open Questions
 * **Credential lifetime.** One hour is a starting point. The right value
   balances revocation latency against re-minting traffic, and belongs with the
   frontend library's credential cache.
+* **A partition added after mint.** The credential carries the partitions known
+  at mint, so a partition created later is not in the filter until the next
+  mint. The token lifetime bounds the window; a partition fingerprint in the
+  index and token would close it further if needed.
 
 Rejected Alternatives
 *********************
@@ -486,6 +510,12 @@ References
 * ``lms/djangoapps/course_blocks/api.py``, the course-block access
   transformers -
   https://github.com/openedx/openedx-platform/blob/master/lms/djangoapps/course_blocks/api.py
+* ``lms/djangoapps/course_blocks/transformers/user_partitions.py``, the
+  per-partition access intersection -
+  https://github.com/openedx/openedx-platform/blob/master/lms/djangoapps/course_blocks/transformers/user_partitions.py
+* ``cms/djangoapps/contentstore/course_group_config.py``, the direct-only group
+  usage info -
+  https://github.com/openedx/openedx-platform/blob/master/cms/djangoapps/contentstore/course_group_config.py
 * ``openedx/openedx-search#10``, ADR for learner courseware search -
   https://github.com/openedx/openedx-search/issues/10
 * ``openedx/openedx-search#12``, the restricted tenant token API -
