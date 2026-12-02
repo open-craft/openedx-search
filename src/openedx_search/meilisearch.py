@@ -8,8 +8,8 @@ the library keeps Django as its only dependency.
 Meilisearch applies index changes asynchronously and answers with a task id.
 The lifecycle methods wait for their tasks, because a deploy that ignores a
 failed settings update would keep serving the old settings. Writes return the
-task id to the caller as a ``WriteReceipt``; ``check_write`` performs one poll
-and never sleeps, since scheduling belongs to the indexing worker.
+task id as a ``WriteReceipt``; ``check_write`` performs one poll and never
+sleeps.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ class MeilisearchAdapter(Adapter):
         *,
         transport: HTTPTransport | None = None,
     ) -> None:
-        """Build the transport unless the caller supplies one for testing."""
+        """Build the transport unless one is supplied for testing."""
         super().__init__(registration, backend)
         self._transport = transport or HTTPTransport(
             backend.url,
@@ -142,9 +142,10 @@ class MeilisearchAdapter(Adapter):
         self._create_index(target.name)
 
     def commit_rebuild(self, target: RebuildTarget) -> None:
-        """Swap the target into the live name and delete the old documents."""
+        """Wait for the target's writes, swap it in and delete the old documents."""
         if self._index(self.index) is None:
             self._create_index(self.index)
+        self._wait_for_index(target.name)
         self._swap(self.index, target.name)
         self._delete_index(target.name)
 
@@ -195,6 +196,34 @@ class MeilisearchAdapter(Adapter):
             return receipt
         task = self._transport.request("GET", f"/tasks/{receipt.task_id}")
         return _poll_receipt(receipt, task)
+
+    def check_writes(self, receipts: Sequence[WriteReceipt]) -> tuple[WriteReceipt, ...]:
+        """Check the pending tasks in one request, preserving order."""
+        if not receipts:
+            return ()
+        pending = [receipt for receipt in receipts if not receipt.complete and receipt.task_id is not None]
+        if not pending:
+            return tuple(receipts)
+        ids = ",".join(str(receipt.task_id) for receipt in pending)
+        response = self._transport.request("GET", f"/tasks?uids={ids}")
+        results = response.get("results") if isinstance(response, Mapping) else None
+        if not isinstance(results, list):
+            raise AdapterError("Meilisearch returned an invalid task list")
+        tasks = {
+            task.get("uid"): task
+            for task in results
+            if isinstance(task, Mapping) and isinstance(task.get("uid"), int)
+        }
+        updated: list[WriteReceipt] = []
+        for receipt in receipts:
+            if receipt.complete or receipt.task_id is None:
+                updated.append(receipt)
+                continue
+            task = tasks.get(receipt.task_id)
+            if task is None:
+                raise WriteFailed(f"Meilisearch task {receipt.task_id} is unknown")
+            updated.append(_poll_receipt(receipt, task))
+        return tuple(updated)
 
     def search(self, query: Any) -> SearchResult:
         """Run one search once the query model exists (FAL-4406)."""
@@ -343,6 +372,25 @@ class MeilisearchAdapter(Adapter):
             "Meilisearch did not list the tenant token key; use a listed API key "
             "or configure search_api_key"
         )
+
+    def _wait_for_index(self, uid: str) -> None:
+        """Wait for the index's enqueued and processing tasks."""
+        deadline = time.monotonic() + TASK_TIMEOUT
+        interval = TASK_POLL_INTERVAL
+        while True:
+            response = self._transport.request(
+                "GET",
+                f"/tasks?indexUids={_quote(uid)}&statuses=enqueued,processing&limit=1",
+            )
+            results = response.get("results") if isinstance(response, Mapping) else None
+            if not isinstance(results, list):
+                raise AdapterError("Meilisearch returned an invalid task list")
+            if not results:
+                return
+            if time.monotonic() > deadline:
+                raise AdapterError(f"Meilisearch tasks for {uid!r} did not finish")
+            time.sleep(interval)
+            interval = min(interval * 2, MAX_POLL_INTERVAL)
 
     def _wait(self, response: object) -> None:
         """Wait for a lifecycle task to succeed."""
