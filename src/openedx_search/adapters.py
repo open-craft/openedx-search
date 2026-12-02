@@ -2,9 +2,8 @@
 Engine adapter contract for openedx-search.
 
 This module is the executable form of ADR 0002's adapter contract. An adapter
-implements one engine; the library will resolve it from ``BackendConfig.engine``
-when the engine adapters land and delegate the operations below. The abstract
-class exists so an engine contribution has one place to see the full surface.
+implements one engine. The abstract class exists so an engine contribution has
+one place to see the full surface.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -63,7 +63,30 @@ class UnsupportedSchema(AdapterError):
 
 
 class WriteFailed(AdapterError):
-    """The engine reported a failed write."""
+    """
+    The engine reported a failed write.
+
+    ``unit`` names the consumer batch that failed, when the write belongs to
+    one. It is part of the message as well as the attribute.
+    """
+
+    def __init__(self, message: str, *, unit: str | None = None) -> None:
+        """Store the unit and include it in the message."""
+        self.unit = unit
+        super().__init__(f"{message} (unit {unit!r})" if unit is not None else message)
+
+    def with_unit(self, unit: str | None) -> WriteFailed:
+        """
+        Return this failure with ``unit`` when it does not already have one.
+
+        The returned failure keeps the concrete class, so a subclass stays
+        intact. A failure that already names a unit is returned unchanged.
+        """
+        if self.unit is not None or unit is None:
+            return self
+        wrapped = type(self)(str(self), unit=unit)
+        wrapped.__cause__ = self
+        return wrapped
 
 
 class FilterOperator(StrEnum):
@@ -206,10 +229,17 @@ class CredentialScope:
 
 @dataclass(frozen=True)
 class WriteReceipt:
-    """Submission acknowledgment; completion is distinct from submission."""
+    """
+    Submission acknowledgment; completion is distinct from submission.
+
+    ``unit`` is set by ``rebuild`` on the receipts it queues, so a failure can
+    name the consumer batch even when the window holds several of them. An
+    adapter preserves it through ``check_write`` and ``check_writes``.
+    """
 
     task_id: int | None = None
     complete: bool = False
+    unit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +281,7 @@ class SearchCredential:
 @dataclass(frozen=True)
 class RebuildTarget:
     """
-    A rebuild target minted by the library for ``begin_rebuild``.
+    A target for one rebuild, passed to ``begin_rebuild``.
 
     ``generation`` is unique to one rebuild and is not the schema version, so a
     second rebuild at the same version never derives the live index's name. That
@@ -286,7 +316,11 @@ class RebuildTarget:
 
 @dataclass(frozen=True)
 class ReconcileResult:
-    """What ``reconcile`` changed for one index."""
+    """
+    What ``reconcile`` applied for one index.
+
+    ``changed`` is false when the adapter left the index alone.
+    """
 
     index: str
     version: int
@@ -318,11 +352,15 @@ class SearchQuery:
     def __post_init__(self) -> None:
         """Validate the query and freeze the filter groups."""
         if not isinstance(self.text, str):
-            raise ValueError("text must be a string")
+            raise TypeError("text must be a string")
         object.__setattr__(self, "filters", normalize_filter_expression(self.filters))
-        if isinstance(self.offset, bool) or not isinstance(self.offset, int) or self.offset < 0:
+        if isinstance(self.offset, bool) or not isinstance(self.offset, int):
+            raise TypeError("offset must be an integer")
+        if self.offset < 0:
             raise ValueError("offset must be a non-negative integer")
-        if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit < 1:
+        if isinstance(self.limit, bool) or not isinstance(self.limit, int):
+            raise TypeError("limit must be an integer")
+        if self.limit < 1:
             raise ValueError("limit must be a positive integer")
 
 
@@ -368,25 +406,24 @@ class Adapter(ABC):
 
     @abstractmethod
     def validate_schema(self) -> None:
-        """
-        Raise ``UnsupportedSchema`` when the adapter cannot represent ``self.schema``.
-
-        The Django system check calls this for each registration; registration
-        itself never resolves an adapter.
-        """
+        """Raise ``UnsupportedSchema`` when the adapter cannot represent ``self.schema``."""
 
     @abstractmethod
     def reconcile(self) -> ReconcileResult:
-        """Create the index if needed and apply drift-free settings from ``self.schema``."""
+        """
+        Create the index if needed and apply the differences it can fix in place.
+
+        It never reindexes documents, so a schema version change needs
+        ``rebuild``. ``changed`` is true only when it applied something.
+        """
 
     @abstractmethod
     def begin_rebuild(self, target: RebuildTarget) -> None:
         """
         Create and configure ``target`` from ``self.schema``.
 
-        The library mints ``target`` and holds the rebuild lease before this
-        call, so no other rebuild can create or clean a target for this use case
-        at the same time. The adapter removes leftovers with the same index and
+        The target is leased to one rebuild, so no other rebuild can create or
+        clean a target for this use case at the same time. The adapter removes leftovers with the same index and
         version prefix, except ``target`` and the live index: a leftover would
         keep documents deleted after the crash if reused, and the live index
         must never be removed. On Typesense the live index is the collection
@@ -396,11 +433,21 @@ class Adapter(ABC):
 
     @abstractmethod
     def commit_rebuild(self, target: RebuildTarget) -> None:
-        """Wait for the target's writes, swap it in and delete the old target."""
+        """
+        Wait for the target's writes, swap it in and delete the old target.
+
+        A failure after the swap leaves the target live; ``abort_rebuild`` must
+        not delete it.
+        """
 
     @abstractmethod
     def abort_rebuild(self, target: RebuildTarget) -> None:
-        """Discard ``target`` after a failed rebuild."""
+        """
+        Discard ``target`` after a failed rebuild.
+
+        It must be a no-op when the target is already live, which happens when
+        ``commit_rebuild`` swapped it and then failed to delete the old target.
+        """
 
     @abstractmethod
     def upsert(self, documents: DocumentBatch, target: RebuildTarget | None = None) -> WriteReceipt:
@@ -419,6 +466,28 @@ class Adapter(ABC):
     @abstractmethod
     def check_write(self, receipt: WriteReceipt) -> WriteReceipt:
         """Perform one status check; never sleep or retry."""
+
+    def check_writes(self, receipts: Sequence[WriteReceipt]) -> tuple[WriteReceipt, ...]:
+        """
+        Check each receipt once, preserving order and the receipt's unit.
+
+        The default polls one receipt at a time. An adapter whose engine has a
+        batch task endpoint overrides this to check the batch in one request.
+        A failed check raises ``WriteFailed`` with the receipt's unit.
+        """
+        updated = []
+        for receipt in receipts:
+            try:
+                checked = self.check_write(receipt)
+            except WriteFailed as exc:
+                wrapped = exc.with_unit(receipt.unit)
+                if wrapped is exc:
+                    raise
+                raise wrapped from exc
+            if checked.unit is None:
+                checked = dataclass_replace(checked, unit=receipt.unit)
+            updated.append(checked)
+        return tuple(updated)
 
     @abstractmethod
     def search(self, query: SearchQuery) -> SearchResult:

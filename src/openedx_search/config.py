@@ -13,16 +13,24 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from django.conf import settings
+from django.core.cache import InvalidCacheBackendError, caches
+from django.core.cache.backends.base import BaseCache
 from django.core.exceptions import ImproperlyConfigured
 
 __all__ = [
     "BackendConfig",
     "BackendNotConfigured",
     "BackendNotFound",
+    "DEFAULT_REBUILD_WINDOW",
+    "REBUILD_LEASE_SECONDS",
     "get_backend_config",
+    "get_rebuild_cache",
+    "get_rebuild_window",
 ]
 
 KNOWN_KEYS = frozenset({"engine", "url", "api_key", "search_api_key", "public_url"})
+DEFAULT_REBUILD_WINDOW = 20
+REBUILD_LEASE_SECONDS = 300
 
 
 class BackendNotConfigured(ImproperlyConfigured):
@@ -60,13 +68,19 @@ class BackendConfig:
         """Validate the connection settings."""
         for attribute in ("engine", "url", "api_key"):
             value = getattr(self, attribute)
-            if not isinstance(value, str) or not value:
+            if not isinstance(value, str):
+                raise TypeError(f"{attribute} must be a string")
+            if not value:
                 raise ValueError(f"{attribute} must be a non-empty string")
         if self.search_api_key is not None:
-            if not isinstance(self.search_api_key, str) or not self.search_api_key:
+            if not isinstance(self.search_api_key, str):
+                raise TypeError("search_api_key must be a string")
+            if not self.search_api_key:
                 raise ValueError("search_api_key must be a non-empty string")
         if self.public_url is not None:
-            if not isinstance(self.public_url, str) or not self.public_url:
+            if not isinstance(self.public_url, str):
+                raise TypeError("public_url must be a string")
+            if not self.public_url:
                 raise ValueError("public_url must be a non-empty string")
 
 
@@ -129,5 +143,37 @@ def get_backend_config(use_case: str | None = None) -> BackendConfig:
             search_api_key=search_api_key,
             public_url=public_url,
         )
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise BackendNotFound(f"Search backend {name!r}: {exc}") from exc
+
+
+def get_rebuild_cache() -> BaseCache:
+    """
+    Return the cache shared by the rebuild lease.
+
+    ``OPENEDX_SEARCH_CACHE_ALIAS`` selects it and defaults to ``default``. ADR
+    0002 requires a cache shared by every writer process, so a process-local
+    alias aborts a rebuild instead of corrupting it. Use a dedicated Redis
+    cache; the platform default is memcached, where an eviction loses the lease.
+    """
+    alias = getattr(settings, "OPENEDX_SEARCH_CACHE_ALIAS", "default")
+    if not isinstance(alias, str) or not alias:
+        raise ImproperlyConfigured("OPENEDX_SEARCH_CACHE_ALIAS must be a cache alias")
+    try:
+        return caches[alias]
+    except InvalidCacheBackendError as exc:
+        raise ImproperlyConfigured(f"OPENEDX_SEARCH_CACHE_ALIAS {alias!r} is not a configured cache") from exc
+
+
+def get_rebuild_window() -> int:
+    """
+    Return the number of unconfirmed rebuild tasks kept in flight.
+
+    ``OPENEDX_SEARCH_REBUILD_WINDOW`` defaults to 20, the value measured for the
+    Studio reindex in ADR 0003. A value of 1 restores the wait-per-batch
+    behavior.
+    """
+    window = getattr(settings, "OPENEDX_SEARCH_REBUILD_WINDOW", DEFAULT_REBUILD_WINDOW)
+    if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+        raise ImproperlyConfigured("OPENEDX_SEARCH_REBUILD_WINDOW must be a positive integer")
+    return window

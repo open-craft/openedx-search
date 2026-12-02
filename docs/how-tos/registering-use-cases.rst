@@ -150,7 +150,12 @@ mid-run; the retry covers the pause.
 The rebuild target and lease live in the cache selected by
 ``OPENEDX_SEARCH_CACHE_ALIAS`` (default ``default``). Point it at a shared Redis
 cache, not the platform's memcached default: an eviction aborts the rebuild
-rather than corrupting it.
+rather than corrupting it. ``OPENEDX_SEARCH_REBUILD_WINDOW`` sets how many
+unconfirmed batches the rebuild keeps in flight; it defaults to 20. The lease
+expires after five minutes and is refreshed between batches, so a crashed
+worker stops blocking the next rebuild after the TTL. A single wait for pending
+writes is bounded at five minutes; a stuck task aborts the target and releases
+the lease.
 
 Indexing tasks should carry a document key and re-read the document when they
 run, so a task enqueued before the pause writes the new shape when it is

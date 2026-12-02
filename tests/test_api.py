@@ -1,57 +1,64 @@
 """Tests for the consumer API contracts."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any, NoReturn
 
 import pytest
+from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 
 from openedx_search.adapters import (
     AdapterError,
     CredentialScope,
+    DocumentBatch,
     FilterGroup,
     FilterTerm,
+    RebuildTarget,
+    SearchCredential,
     SearchQuery,
     SearchResult,
+    WriteFailed,
     WriteReceipt,
-    register_adapter,
 )
 from openedx_search.api import (
     DEFAULT_CREDENTIAL_LIFETIME,
     DocumentError,
+    RebuildInProgress,
+    RebuildTimeout,
+    SchemaVersionMismatch,
+    SourceBatch,
+    _rebuild_key,
     check_write,
     delete,
+    indexes,
     mint_credential,
+    rebuild,
+    reconcile,
     search,
     upsert,
 )
-from openedx_search.config import BackendConfig
+from openedx_search.config import get_rebuild_cache
 from openedx_search.registry import UseCaseNotRegistered, register_use_case
-from tests.fakes import SIMPLE_REGISTRATION, FakeAdapter
+from tests.fakes import FakeAdapter
 from tests.fixtures import STUDIO_COURSE
 
-FAKE_BACKENDS = {
-    "default": {"engine": "fake", "url": "http://fake", "api_key": "secret"},
-}
+
+def batch_source(
+    *batches: Sequence[Mapping[str, Any]],
+    unit: str = "simple",
+) -> Callable[[], list[SourceBatch]]:
+    """Return a rebuild source that tags each batch with a unit."""
+    return lambda: [SourceBatch(unit, batch) for batch in batches]
+
 
 MOMENT = datetime(2026, 12, 31, 12, tzinfo=UTC)
 
 
-@pytest.fixture(name="fake_adapter")
-def _fake_adapter() -> Iterator[FakeAdapter]:
-    """Register the simple use case and a recording adapter for it."""
-    register_use_case(SIMPLE_REGISTRATION)
-    adapter = FakeAdapter(
-        SIMPLE_REGISTRATION,
-        BackendConfig(name="default", engine="fake", url="http://fake", api_key="secret"),
-    )
-    register_adapter("fake", lambda registration, backend: adapter)
-    with override_settings(
-        OPENEDX_SEARCH_BACKENDS=FAKE_BACKENDS,
-        OPENEDX_SEARCH_DEFAULT_BACKEND="default",
-    ):
-        yield adapter
+def pending_upsert(fake_adapter: FakeAdapter, task_id: int = 1) -> None:
+    """Make the fake return an incomplete receipt so the window checks it."""
+    fake_adapter.upsert = lambda documents, target=None: WriteReceipt(task_id=task_id)
 
 
 def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
@@ -70,12 +77,14 @@ def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
     assert before + timedelta(hours=1) <= credential.expires_at <= after + timedelta(hours=1)
 
 
-def test_mint_credential_rejects_a_mismatched_expiry(fake_adapter: FakeAdapter, monkeypatch) -> None:
+def test_mint_credential_rejects_a_mismatched_expiry(
+    fake_adapter: FakeAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An adapter that returns a different expiry would mislead the browser."""
     scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
     original = fake_adapter.mint_credential
 
-    def mismatched(scope, expires_at):
+    def mismatched(scope: CredentialScope, expires_at: datetime) -> SearchCredential:
         credential = original(scope, expires_at)
         return replace(credential, expires_at=expires_at + timedelta(seconds=1))
 
@@ -86,13 +95,15 @@ def test_mint_credential_rejects_a_mismatched_expiry(fake_adapter: FakeAdapter, 
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_mint_credential_truncates_the_expiry_to_whole_seconds(monkeypatch) -> None:
+def test_mint_credential_truncates_the_expiry_to_whole_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The returned expiry is the whole-second value the engine embeds."""
     frozen = MOMENT.replace(microsecond=789000)
 
     class FrozenDatetime(datetime):
         @classmethod
-        def now(cls, tz=None):
+        def now(cls: type[datetime], tz: Any = None) -> datetime:
             return frozen if tz is None else frozen.astimezone(tz)
 
     monkeypatch.setattr("openedx_search.api.datetime", FrozenDatetime)
@@ -126,17 +137,17 @@ def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
     ],
 )
 def test_mint_credential_rejects_invalid_arguments(
-    fake_adapter: FakeAdapter, scope, expires_in, error, message
+    fake_adapter: FakeAdapter, scope: object, expires_in: object, error: type[Exception], message: str
 ) -> None:
     """Invalid input fails before the adapter is resolved."""
     with pytest.raises(error, match=message):
-        mint_credential("simple", scope, expires_in)
+        mint_credential("simple", scope, expires_in)  # type: ignore[arg-type]
 
     assert fake_adapter.calls == []
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_mint_credential_unknown_use_case():
+def test_mint_credential_unknown_use_case() -> None:
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
         mint_credential("missing", CredentialScope(), timedelta(hours=1))
@@ -182,9 +193,9 @@ def test_upsert_unknown_use_case() -> None:
         (("doc-1",), ("doc-1",)),
     ],
 )
-def test_delete_by_primary_keys(fake_adapter: FakeAdapter, primary_keys, expected) -> None:
+def test_delete_by_primary_keys(fake_adapter: FakeAdapter, primary_keys: object, expected: tuple[str, ...]) -> None:
     """A key or a sequence is normalized to a tuple and reaches the adapter."""
-    delete("simple", primary_keys)
+    delete("simple", primary_keys)  # type: ignore[arg-type]
 
     assert fake_adapter.calls[-1] == ("delete", expected, None, None)
 
@@ -201,10 +212,12 @@ def test_delete_by_primary_keys(fake_adapter: FakeAdapter, primary_keys, expecte
         ("a" * 469, ValueError, "maximum is 468"),
     ],
 )
-def test_delete_rejects_invalid_primary_keys(fake_adapter: FakeAdapter, primary_keys, error, message) -> None:
+def test_delete_rejects_invalid_primary_keys(
+    fake_adapter: FakeAdapter, primary_keys: object, error: type[Exception], message: str
+) -> None:
     """Nothing reaches the adapter when a key is invalid."""
     with pytest.raises(error, match=message):
-        delete("simple", primary_keys)
+        delete("simple", primary_keys)  # type: ignore[arg-type]
 
     assert fake_adapter.calls == []
 
@@ -306,7 +319,61 @@ def test_check_write_unknown_use_case() -> None:
         check_write("missing", WriteReceipt())
 
 
-def test_search_delegates_the_query_to_the_adapter(fake_adapter):
+@pytest.mark.usefixtures("fake_adapter")
+def test_check_write_preserves_the_unit() -> None:
+    """A successful check keeps the unit the receipt carried."""
+    result = check_write("simple", WriteReceipt(task_id=7, unit="course-1"))
+
+    assert result.unit == "course-1"
+
+
+def test_check_write_names_the_unit_when_the_engine_does_not(fake_adapter: FakeAdapter) -> None:
+    """A failure without a unit borrows the receipt's unit."""
+
+    def fail(receipt: WriteReceipt) -> NoReturn:
+        raise WriteFailed("task failed")
+
+    fake_adapter.check_write = fail
+
+    with pytest.raises(WriteFailed) as excinfo:
+        check_write("simple", WriteReceipt(task_id=7, unit="course-1"))
+
+    assert excinfo.value.unit == "course-1"
+
+
+def test_check_write_keeps_the_unit_the_engine_reports(fake_adapter: FakeAdapter) -> None:
+    """A failure that already names a unit is not wrapped again."""
+
+    def fail(receipt: WriteReceipt) -> NoReturn:
+        raise WriteFailed("task failed", unit="from-engine")
+
+    fake_adapter.check_write = fail
+
+    with pytest.raises(WriteFailed) as excinfo:
+        check_write("simple", WriteReceipt(task_id=7, unit="course-1"))
+
+    assert excinfo.value.unit == "from-engine"
+
+
+def test_check_write_keeps_a_unit_the_engine_returns(fake_adapter: FakeAdapter) -> None:
+    """A successful check does not overwrite a unit the adapter already set."""
+    fake_adapter.check_write = lambda receipt: WriteReceipt(complete=True, unit="from-engine")
+
+    result = check_write("simple", WriteReceipt(task_id=7, unit="course-1"))
+
+    assert result.unit == "from-engine"
+
+
+def test_check_writes_keeps_a_unit_the_engine_returns(fake_adapter: FakeAdapter) -> None:
+    """The default batch check does not overwrite the adapter's unit."""
+    fake_adapter.check_write = lambda receipt: WriteReceipt(complete=True, unit="from-engine")
+
+    result = fake_adapter.check_writes((WriteReceipt(task_id=7, unit="course-1"),))
+
+    assert result[0].unit == "from-engine"
+
+
+def test_search_delegates_the_query_to_the_adapter(fake_adapter: FakeAdapter) -> None:
     """The typed query reaches the adapter unchanged and its result is returned."""
     query = SearchQuery(text="hello", limit=5)
 
@@ -316,9 +383,470 @@ def test_search_delegates_the_query_to_the_adapter(fake_adapter):
     assert result == SearchResult(documents=(), total=0)
 
 
-def test_search_requires_a_typed_query(fake_adapter):
+def test_search_requires_a_typed_query(fake_adapter: FakeAdapter) -> None:
     """A raw mapping is not a query, so nothing reaches the adapter."""
-    with pytest.raises(ValueError, match="SearchQuery"):
-        search("simple", {"text": "hello"})
+    with pytest.raises(TypeError, match="SearchQuery"):
+        search("simple", {"text": "hello"})  # type: ignore[arg-type]
 
     assert fake_adapter.calls == []
+
+
+def test_rebuild_streams_batches_into_the_target(fake_adapter: FakeAdapter) -> None:
+    """The source batches go to the target, then the target is committed."""
+    result = rebuild(
+        "simple",
+        batch_source(
+            [{"id": "doc-1", "title": "A"}],
+            [{"id": "doc-2", "title": "B"}],
+        ),
+    )
+
+    assert result.documents == 2
+    assert ("begin_rebuild", result.target) in fake_adapter.calls
+    assert ("upsert", ({"id": "doc-1", "title": "A"},), result.target) in fake_adapter.calls
+    assert ("upsert", ({"id": "doc-2", "title": "B"},), result.target) in fake_adapter.calls
+    assert fake_adapter.calls[-1] == ("commit_rebuild", result.target)
+    assert get_rebuild_cache().get(_rebuild_key("simple")) is None
+
+
+def test_rebuild_names_the_unit_of_a_failed_upsert(fake_adapter: FakeAdapter) -> None:
+    """A synchronous rejection names the batch's unit."""
+
+    def fail(documents: DocumentBatch, target: RebuildTarget | None = None) -> NoReturn:
+        raise WriteFailed("engine rejected the batch")
+
+    fake_adapter.upsert = fail
+
+    with pytest.raises(WriteFailed) as excinfo:
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}], unit="course-1"))
+
+    assert excinfo.value.unit == "course-1"
+    assert "course-1" in str(excinfo.value)
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+
+
+def test_rebuild_names_the_unit_of_a_failed_task(fake_adapter: FakeAdapter) -> None:
+    """A failed window task names the batch that owns it."""
+
+    def check_writes(receipts: Sequence[WriteReceipt]) -> tuple[WriteReceipt, ...]:
+        raise WriteFailed("task failed", unit=receipts[0].unit)
+
+    fake_adapter.check_writes = check_writes
+    pending_upsert(fake_adapter)
+
+    with pytest.raises(WriteFailed) as excinfo:
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}], unit="course-1"))
+
+    assert excinfo.value.unit == "course-1"
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+
+
+@override_settings(OPENEDX_SEARCH_REBUILD_WINDOW=1)
+def test_rebuild_names_the_unit_when_the_engine_does_not(fake_adapter: FakeAdapter) -> None:
+    """The default batch check borrows the receipt's unit for the failure."""
+
+    def fail(receipt: WriteReceipt) -> NoReturn:
+        raise WriteFailed("task failed")
+
+    fake_adapter.check_write = fail
+    pending_upsert(fake_adapter)
+
+    with pytest.raises(WriteFailed) as excinfo:
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}], unit="course-1"))
+
+    assert excinfo.value.unit == "course-1"
+
+
+@override_settings(OPENEDX_SEARCH_REBUILD_WINDOW=1)
+def test_rebuild_keeps_the_unit_the_check_reports(fake_adapter: FakeAdapter) -> None:
+    """The default batch check re-raises a failure that already has a unit."""
+
+    def fail(receipt: WriteReceipt) -> NoReturn:
+        raise WriteFailed("task failed", unit="from-engine")
+
+    fake_adapter.check_write = fail
+    pending_upsert(fake_adapter)
+
+    with pytest.raises(WriteFailed) as excinfo:
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}], unit="course-1"))
+
+    assert excinfo.value.unit == "from-engine"
+
+
+def test_rebuild_keeps_the_unit_the_engine_reports(fake_adapter: FakeAdapter) -> None:
+    """An upsert failure that already names a unit is not wrapped again."""
+
+    def fail(documents: DocumentBatch, target: RebuildTarget | None = None) -> NoReturn:
+        raise WriteFailed("engine rejected the batch", unit="from-engine")
+
+    fake_adapter.upsert = fail
+
+    with pytest.raises(WriteFailed) as excinfo:
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}], unit="course-1"))
+
+    assert excinfo.value.unit == "from-engine"
+
+
+def test_rebuild_tags_each_receipt_with_its_unit(fake_adapter: FakeAdapter) -> None:
+    """The unit travels with the receipt into the window."""
+    seen = []
+
+    def check_writes(receipts: Sequence[WriteReceipt]) -> tuple[WriteReceipt, ...]:
+        seen.extend(receipts)
+        return tuple(WriteReceipt(complete=True, unit=receipt.unit) for receipt in receipts)
+
+    fake_adapter.check_writes = check_writes
+    pending_upsert(fake_adapter)
+
+    rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}], unit="course-1"))
+
+    assert [receipt.unit for receipt in seen] == ["course-1"]
+
+
+@override_settings(OPENEDX_SEARCH_REBUILD_WINDOW=1)
+def test_rebuild_checks_the_window(fake_adapter: FakeAdapter) -> None:
+    """A full window is checked before the source produces more."""
+    pending_upsert(fake_adapter)
+
+    rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert ("check_write", WriteReceipt(task_id=1, unit="simple")) in fake_adapter.calls
+
+
+def test_rebuild_does_not_queue_a_complete_receipt(fake_adapter: FakeAdapter) -> None:
+    """A synchronous receipt needs no later status request."""
+    rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert not [call for call in fake_adapter.calls if call[0] == "check_write"]
+
+
+def test_rebuild_does_not_lease_when_the_window_is_invalid(fake_adapter: FakeAdapter) -> None:
+    """A bad setting raises before the lease is acquired."""
+    with override_settings(OPENEDX_SEARCH_REBUILD_WINDOW="20"):
+        with pytest.raises(ImproperlyConfigured):
+            rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert get_rebuild_cache().get(_rebuild_key("simple")) is None
+    assert not [call for call in fake_adapter.calls if call[0] == "begin_rebuild"]
+
+
+@override_settings(OPENEDX_SEARCH_REBUILD_WINDOW=1)
+def test_rebuild_times_out_waiting_for_a_task(fake_adapter: FakeAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A task that stays pending cannot hold the lease forever."""
+    pending_upsert(fake_adapter)
+    monkeypatch.setattr("openedx_search.api._REBUILD_WAIT_TIMEOUT", 0)
+
+    with pytest.raises(RebuildTimeout, match="waited too long"):
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+    assert get_rebuild_cache().get(_rebuild_key("simple")) is None
+
+
+@override_settings(OPENEDX_SEARCH_REBUILD_WINDOW=20)
+def test_rebuild_times_out_draining_a_task(fake_adapter: FakeAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final drain has the same deadline as the window wait."""
+    pending_upsert(fake_adapter)
+    monkeypatch.setattr("openedx_search.api._REBUILD_WAIT_TIMEOUT", 0)
+
+    with pytest.raises(RebuildTimeout, match="waited too long"):
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+    assert get_rebuild_cache().get(_rebuild_key("simple")) is None
+
+
+def test_rebuild_preserves_the_source_error_when_abort_fails(fake_adapter: FakeAdapter) -> None:
+    """A failing cleanup does not mask the error that caused it."""
+
+    def fail_source() -> NoReturn:
+        raise RuntimeError("database down")
+
+    def fail_abort(target: RebuildTarget) -> NoReturn:
+        fake_adapter.calls.append(("abort_rebuild", target))
+        raise RuntimeError("engine unreachable")
+
+    fake_adapter.abort_rebuild = fail_abort
+
+    with pytest.raises(RuntimeError, match="database down"):
+        rebuild("simple", fail_source)
+
+    assert get_rebuild_cache().get(_rebuild_key("simple")) is None
+
+
+def test_rebuild_rejects_a_concurrent_rebuild(fake_adapter: FakeAdapter) -> None:
+    """The lease allows one rebuild per use case."""
+    cache = get_rebuild_cache()
+    held = RebuildTarget(index="simple_index", version=1, generation="held")
+    cache.add(_rebuild_key("simple"), held, timeout=300)
+
+    with pytest.raises(RebuildInProgress, match="already running"):
+        rebuild("simple", lambda: [])
+
+    assert cache.get(_rebuild_key("simple")) == held
+    assert not [call for call in fake_adapter.calls if call[0] == "begin_rebuild"]
+
+
+def test_rebuild_aborts_when_the_source_fails(fake_adapter: FakeAdapter) -> None:
+    """A source failure discards the target and releases the lease."""
+
+    def source() -> NoReturn:
+        raise RuntimeError("database down")
+
+    with pytest.raises(RuntimeError, match="database down"):
+        rebuild("simple", source)
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+    assert get_rebuild_cache().get(_rebuild_key("simple")) is None
+
+
+def test_rebuild_aborts_on_an_invalid_document(fake_adapter: FakeAdapter) -> None:
+    """Validation runs before a bad batch reaches the target."""
+    with pytest.raises(DocumentError, match="required field 'title'"):
+        rebuild("simple", batch_source([{"id": "doc-1"}]))
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+    assert not [call for call in fake_adapter.calls if call[0] == "upsert"]
+
+
+def test_rebuild_aborts_when_the_lease_is_lost(fake_adapter: FakeAdapter) -> None:
+    """A worker that lost the lease stops before writing."""
+    cache = get_rebuild_cache()
+
+    def source() -> list[SourceBatch]:
+        cache.delete(_rebuild_key("simple"))
+        return [SourceBatch("simple", [{"id": "doc-1", "title": "A"}])]
+
+    with pytest.raises(RebuildInProgress, match="lease"):
+        rebuild("simple", source)
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+
+
+def test_rebuild_stops_when_the_lease_changes_before_commit(fake_adapter: FakeAdapter) -> None:
+    """A stale worker does not swap a target that missed concurrent writes."""
+    cache = get_rebuild_cache()
+    other = RebuildTarget(index="simple_index", version=1, generation="other")
+
+    def check_writes(receipts: Sequence[WriteReceipt]) -> tuple[WriteReceipt, ...]:
+        cache.set(_rebuild_key("simple"), other, timeout=300)
+        return tuple(WriteReceipt(complete=True) for _ in receipts)
+
+    fake_adapter.check_writes = check_writes
+    pending_upsert(fake_adapter)
+
+    with pytest.raises(RebuildInProgress, match="taken over"):
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+    assert cache.get(_rebuild_key("simple")) == other
+
+
+def test_upsert_dual_writes_to_the_target(fake_adapter: FakeAdapter) -> None:
+    """A matching rebuild target receives the same batch."""
+    cache = get_rebuild_cache()
+    target = RebuildTarget(index="simple_index", version=1, generation="gen1")
+    cache.set(_rebuild_key("simple"), target, timeout=300)
+    document = {"id": "doc-1", "title": "A"}
+
+    receipt = upsert("simple", [document])
+
+    assert receipt.complete
+    assert fake_adapter.calls == [
+        ("upsert", (document,), None),
+        ("upsert", (document,), target),
+    ]
+
+
+def test_upsert_rejects_a_version_mismatch(fake_adapter: FakeAdapter) -> None:
+    """An old writer does not write a stale shape to a migration target."""
+    cache = get_rebuild_cache()
+    target = RebuildTarget(index="simple_index", version=2, generation="gen2")
+    cache.set(_rebuild_key("simple"), target, timeout=300)
+
+    with pytest.raises(SchemaVersionMismatch, match="version 2"):
+        upsert("simple", [{"id": "doc-1", "title": "A"}])
+
+    assert fake_adapter.calls == []
+
+
+def test_delete_dual_writes_to_the_target(fake_adapter: FakeAdapter) -> None:
+    """A delete reaches the live index and the matching target."""
+    cache = get_rebuild_cache()
+    target = RebuildTarget(index="simple_index", version=1, generation="gen1")
+    cache.set(_rebuild_key("simple"), target, timeout=300)
+
+    delete("simple", ["doc-1"])
+
+    assert fake_adapter.calls == [
+        ("delete", ("doc-1",), None, None),
+        ("delete", ("doc-1",), None, target),
+    ]
+
+
+def test_delete_rejects_a_version_mismatch(fake_adapter: FakeAdapter) -> None:
+    """An old writer does not delete from a migration target."""
+    cache = get_rebuild_cache()
+    target = RebuildTarget(index="simple_index", version=2, generation="gen2")
+    cache.set(_rebuild_key("simple"), target, timeout=300)
+
+    with pytest.raises(SchemaVersionMismatch, match="version 2"):
+        delete("simple", ["doc-1"])
+
+    assert fake_adapter.calls == []
+
+
+def test_rebuild_rejects_a_non_callable_source() -> None:
+    """The source is a callable, not an iterable."""
+    with pytest.raises(TypeError, match="callable"):
+        rebuild("simple", "not callable")  # type: ignore[arg-type]
+
+
+def test_rebuild_rejects_a_plain_batch(fake_adapter: FakeAdapter) -> None:
+    """The source yields SourceBatch values, not bare document sequences."""
+    with pytest.raises(TypeError, match="SourceBatch"):
+        rebuild("simple", lambda: ["not a batch"])  # type: ignore[arg-type]
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+
+
+def test_source_batch_rejects_non_sequence_documents() -> None:
+    """A batch's documents must be a sequence, not a string."""
+    with pytest.raises(TypeError, match="sequence"):
+        SourceBatch("course-1", "not a batch")  # type: ignore[arg-type]
+
+
+def test_source_batch_rejects_a_non_string_unit() -> None:
+    """The unit is a string."""
+    with pytest.raises(TypeError, match="unit"):
+        SourceBatch(1, [{"id": "doc-1", "title": "A"}])  # type: ignore[arg-type]
+
+
+def test_source_batch_rejects_an_empty_unit() -> None:
+    """The unit has to name the batch."""
+    with pytest.raises(ValueError, match="unit"):
+        SourceBatch("", [{"id": "doc-1", "title": "A"}])
+
+
+def test_rebuild_skips_an_empty_batch(fake_adapter: FakeAdapter) -> None:
+    """An empty page is not sent to the engine."""
+    result = rebuild("simple", batch_source([], [{"id": "doc-1", "title": "A"}]))
+
+    assert result.documents == 1
+    assert [call for call in fake_adapter.calls if call[0] == "upsert"] == [
+        ("upsert", ({"id": "doc-1", "title": "A"},), result.target)
+    ]
+
+
+def test_rebuild_stops_when_the_lease_expires(fake_adapter: FakeAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lease that cannot be refreshed stops the worker."""
+    cache = get_rebuild_cache()
+    monkeypatch.setattr(cache, "touch", lambda *args, **kwargs: False)
+
+    with pytest.raises(RebuildInProgress, match="lease"):
+        rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+
+
+@override_settings(OPENEDX_SEARCH_REBUILD_WINDOW=1)
+def test_rebuild_waits_when_the_window_is_full(fake_adapter: FakeAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full window sleeps until a task completes."""
+    sleeps = []
+    monkeypatch.setattr("openedx_search.api.time.sleep", sleeps.append)
+    pending = WriteReceipt(task_id=1)
+    checks = iter([(pending,), (WriteReceipt(task_id=1, complete=True),)])
+    fake_adapter.upsert = lambda documents, target=None: pending
+    fake_adapter.check_writes = lambda receipts: next(checks)
+
+    result = rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert result.documents == 1
+    assert sleeps == [0.1]
+
+
+def test_rebuild_drains_a_pending_window(fake_adapter: FakeAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final drain sleeps until the last task completes."""
+    sleeps = []
+    monkeypatch.setattr("openedx_search.api.time.sleep", sleeps.append)
+    pending = WriteReceipt(task_id=1)
+    checks = iter([(pending,), (WriteReceipt(task_id=1, complete=True),)])
+    fake_adapter.upsert = lambda documents, target=None: pending
+    fake_adapter.check_writes = lambda receipts: next(checks)
+
+    rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert sleeps == [0.1]
+
+
+def test_upsert_rejects_an_invalid_cached_target(fake_adapter: FakeAdapter) -> None:
+    """A corrupt cache value fails instead of being treated as no rebuild."""
+    get_rebuild_cache().set(_rebuild_key("simple"), "not a target", timeout=300)
+
+    with pytest.raises(RuntimeError, match="invalid target"):
+        upsert("simple", [{"id": "doc-1", "title": "A"}])
+
+    assert fake_adapter.calls == []
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_indexes_lists_the_registration() -> None:
+    """The status carries the registration and the configured backend."""
+    statuses = indexes()
+
+    assert len(statuses) == 1
+    status = statuses[0]
+    assert (status.use_case, status.index, status.version) == ("simple", "simple_index", 1)
+    assert (status.engine, status.backend) == ("fake", "default")
+    assert status.target is None
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_indexes_reports_the_active_target() -> None:
+    """A running rebuild shows up in the use case's status."""
+    target = RebuildTarget(index="simple_index", version=1, generation="gen1")
+    get_rebuild_cache().set(_rebuild_key("simple"), target, timeout=300)
+
+    assert indexes()[0].target == target
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_indexes_reports_a_backend_error() -> None:
+    """One unconfigured backend does not fail the whole listing."""
+    with override_settings(OPENEDX_SEARCH_USE_CASE_BACKENDS={"simple": "missing"}):
+        statuses = indexes()
+
+    assert len(statuses) == 1
+    assert statuses[0].error
+    assert (statuses[0].engine, statuses[0].backend) == ("", "")
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_indexes_reports_a_corrupt_lease() -> None:
+    """A corrupt lease entry is reported without hiding the use case."""
+    get_rebuild_cache().set(_rebuild_key("simple"), "not a target", timeout=300)
+
+    statuses = indexes()
+
+    assert len(statuses) == 1
+    assert statuses[0].error
+    assert statuses[0].target is None
+
+
+def test_indexes_without_registrations() -> None:
+    """An empty registry produces no statuses."""
+    assert not indexes()
+
+
+def test_reconcile_delegates(fake_adapter: FakeAdapter) -> None:
+    """The use case resolves the adapter and its result is returned."""
+    result = reconcile("simple")
+
+    assert not result.changed
+    assert fake_adapter.calls[-1] == ("reconcile",)
+
+
+def test_reconcile_unknown_use_case() -> None:
+    """The registration must exist."""
+    with pytest.raises(UseCaseNotRegistered):
+        reconcile("missing")

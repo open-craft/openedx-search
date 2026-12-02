@@ -52,6 +52,12 @@ def test_document_id_rejects_an_empty_key() -> None:
         document_id_from_key("")
 
 
+def test_document_id_rejects_a_non_string_key() -> None:
+    """A key is a string."""
+    with pytest.raises(TypeError, match="key must be a string"):
+        document_id_from_key(1)
+
+
 def test_document_id_fits_the_engine_limit() -> None:
     """A long key still yields an id both engines accept."""
     derived = document_id_from_key("block-v1:" + "x" * 600)
@@ -79,7 +85,7 @@ def test_validate_document_id_rejects_a_colon() -> None:
 
 def test_validate_document_id_rejects_non_strings() -> None:
     """Ids are strings, not integers or other objects."""
-    with pytest.raises(ValueError, match="invalid document id"):
+    with pytest.raises(TypeError, match="document id must be a string"):
         validate_document_id(1)
 
 
@@ -321,7 +327,7 @@ def test_id_field_cannot_be_an_array() -> None:
         (Capabilities(sortable=True), "cannot be sortable"),
     ],
 )
-def test_id_field_rejects_indexing_capabilities(capabilities, message) -> None:
+def test_id_field_rejects_indexing_capabilities(capabilities: Capabilities, message: str) -> None:
     """Typesense ignores the declared id field, so these would be dropped."""
     with pytest.raises(SchemaError, match=message):
         IndexSchema(

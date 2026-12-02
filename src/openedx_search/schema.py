@@ -52,7 +52,9 @@ def document_id_from_key(key: str) -> str:
     The result matches ``DOCUMENT_ID_PATTERN`` and fits
     ``MAX_DOCUMENT_ID_BYTES``.
     """
-    if not isinstance(key, str) or not key:
+    if not isinstance(key, str):
+        raise TypeError("key must be a string")
+    if not key:
         raise ValueError("key must be a non-empty string")
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")
     slug = slug[:_MAX_SLUG_LENGTH].rstrip("-")
@@ -62,7 +64,9 @@ def document_id_from_key(key: str) -> str:
 
 def validate_document_id(value: object) -> str:
     """Return ``value`` when it is an engine-safe id, or raise ``ValueError``."""
-    if not isinstance(value, str) or not DOCUMENT_ID_PATTERN.match(value):
+    if not isinstance(value, str):
+        raise TypeError("document id must be a string")
+    if not DOCUMENT_ID_PATTERN.match(value):
         raise ValueError(f"invalid document id {value!r}")
     if len(value) > MAX_DOCUMENT_ID_BYTES:
         raise ValueError(f"document id is {len(value)} bytes; maximum is {MAX_DOCUMENT_ID_BYTES}")
@@ -91,7 +95,7 @@ def _require(condition: bool, message: str) -> None:
         raise SchemaError(message)
 
 
-def _enum(enum_type, value, label: str):
+def _enum(enum_type: type[FieldType], value: object, label: str) -> FieldType:
     """Coerce ``value`` to ``enum_type``, raising ``SchemaError`` if invalid."""
     try:
         return enum_type(value)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -9,6 +10,8 @@ from openedx_search.adapters import (
     Adapter,
     CredentialScope,
     DocumentBatch,
+    FilterExpression,
+    PrimaryKey,
     RebuildTarget,
     ReconcileResult,
     SearchCredential,
@@ -16,6 +19,7 @@ from openedx_search.adapters import (
     SearchResult,
     WriteReceipt,
 )
+from openedx_search.config import BackendConfig
 from openedx_search.registry import UseCaseRegistration
 from openedx_search.schema import Field, FieldType, IndexSchema
 
@@ -23,7 +27,7 @@ from openedx_search.schema import Field, FieldType, IndexSchema
 class FakeAdapter(Adapter):
     """An adapter that records calls instead of talking to an engine."""
 
-    def __init__(self, registration, backend):
+    def __init__(self, registration: UseCaseRegistration, backend: BackendConfig) -> None:
         """Store the registration, backend and an empty call log."""
         super().__init__(registration, backend)
         self.calls: list[tuple[Any, ...]] = []
@@ -31,19 +35,20 @@ class FakeAdapter(Adapter):
     def validate_schema(self) -> None:
         """Accept every schema."""
 
-    def reconcile(self) -> ReconcileResult:  # pragma: no cover - not called by the API tests
-        """Report no change."""
+    def reconcile(self) -> ReconcileResult:
+        """Record the reconcile and report no change."""
+        self.calls.append(("reconcile",))
         return ReconcileResult(index=self.index, version=self.schema.version)
 
-    def begin_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def begin_rebuild(self, target: RebuildTarget) -> None:
         """Record the target creation."""
         self.calls.append(("begin_rebuild", target))
 
-    def commit_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def commit_rebuild(self, target: RebuildTarget) -> None:
         """Record the swap."""
         self.calls.append(("commit_rebuild", target))
 
-    def abort_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def abort_rebuild(self, target: RebuildTarget) -> None:
         """Record the abort."""
         self.calls.append(("abort_rebuild", target))
 
@@ -54,9 +59,9 @@ class FakeAdapter(Adapter):
 
     def delete(
         self,
-        primary_keys=None,
+        primary_keys: PrimaryKey | Sequence[PrimaryKey] | None = None,
         *,
-        filter=None,  # pylint: disable=redefined-builtin
+        filter: FilterExpression | None = None,  # pylint: disable=redefined-builtin
         target: RebuildTarget | None = None,
     ) -> WriteReceipt:
         """Record the delete."""

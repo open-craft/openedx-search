@@ -9,9 +9,11 @@ from openedx_search.adapters import (
     FilterGroup,
     FilterOperator,
     FilterTerm,
+    FilterValue,
     RebuildTarget,
     SearchCredential,
     SearchQuery,
+    WriteFailed,
     normalize_filter_expression,
 )
 from openedx_search.config import BackendConfig
@@ -136,7 +138,9 @@ def test_rebuild_target_name_includes_a_generation() -> None:
         ("studio_content", 2, 20261104, TypeError),
     ],
 )
-def test_rebuild_target_rejects_invalid_parts(index, version, generation, error) -> None:
+def test_rebuild_target_rejects_invalid_parts(
+    index: object, version: object, generation: object, error: type[Exception]
+) -> None:
     """A bad part would render an index name the engine rejects."""
     with pytest.raises(error):
         RebuildTarget(index=index, version=version, generation=generation)
@@ -187,7 +191,7 @@ def test_search_credential_requires_every_field() -> None:
 
 
 @pytest.mark.parametrize("field", ["url", "index_name", "api_key", "engine"])
-def test_search_credential_requires_strings(field) -> None:
+def test_search_credential_requires_strings(field: str) -> None:
     """A non-string field is a type error."""
     values = {
         "url": "https://search.example.com",
@@ -314,7 +318,7 @@ def test_filter_term_accepts_a_release_date_cutoff() -> None:
 
 
 @pytest.mark.parametrize("operator", [FilterOperator.LT, FilterOperator.GE, FilterOperator.GT])
-def test_filter_term_accepts_every_comparison(operator) -> None:
+def test_filter_term_accepts_every_comparison(operator: FilterOperator) -> None:
     """Each ordered comparison takes one number."""
     assert FilterTerm("count", (3,), operator).operator is operator
 
@@ -328,7 +332,7 @@ def test_filter_term_accepts_an_equality_on_one_value() -> None:
 
 
 @pytest.mark.parametrize("value", [3, 2.5, True, datetime(2026, 12, 8, tzinfo=UTC)])
-def test_equality_accepts_every_scalar_type(value) -> None:
+def test_equality_accepts_every_scalar_type(value: FilterValue) -> None:
     """Equality is not limited to numbers, unlike the ordered comparisons."""
     assert FilterTerm("field", (value,), FilterOperator.EQ).values == (value,)
 
@@ -363,14 +367,14 @@ def test_filter_term_rejects_an_unknown_operator() -> None:
 
 
 @pytest.mark.parametrize("operator", [FilterOperator.LE, FilterOperator.LT])
-def test_comparison_takes_exactly_one_value(operator) -> None:
+def test_comparison_takes_exactly_one_value(operator: FilterOperator) -> None:
     """A range with several values has no single meaning."""
     with pytest.raises(ValueError, match="exactly one value"):
         FilterTerm("count", (1, 2), operator)
 
 
 @pytest.mark.parametrize("value", ["2026-12-08", True])
-def test_comparison_rejects_strings_and_booleans(value) -> None:
+def test_comparison_rejects_strings_and_booleans(value: FilterValue) -> None:
     """Ordering is defined for numbers and datetimes only."""
     with pytest.raises(TypeError, match="needs a number or a datetime"):
         FilterTerm("start_date", (value,), FilterOperator.GE)
@@ -388,14 +392,14 @@ def test_filter_term_rejects_none() -> None:
         FilterTerm("last_published", (None,))
 
 
-def test_search_query_defaults_to_the_first_page():
+def test_search_query_defaults_to_the_first_page() -> None:
     """An empty query matches everything and asks for the first page."""
     query = SearchQuery()
 
     assert (query.text, query.filters, query.offset, query.limit) == ("", (), 0, 20)
 
 
-def test_search_query_freezes_filters():
+def test_search_query_freezes_filters() -> None:
     """A list of groups passed at construction is frozen into a tuple."""
     group = FilterGroup((FilterTerm("id", ("doc-1",)),))
 
@@ -408,14 +412,33 @@ def test_search_query_freezes_filters():
 @pytest.mark.parametrize(
     ("kwargs", "error", "message"),
     [
-        ({"text": None}, ValueError, "text must be a string"),
+        ({"text": None}, TypeError, "text must be a string"),
         ({"filters": "id = x"}, TypeError, "not a string"),
         ({"offset": -1}, ValueError, "non-negative integer"),
         ({"limit": 0}, ValueError, "positive integer"),
-        ({"limit": True}, ValueError, "positive integer"),
+        ({"offset": True}, TypeError, "offset must be an integer"),
+        ({"limit": True}, TypeError, "limit must be an integer"),
     ],
 )
-def test_search_query_rejects_invalid_parts(kwargs, error, message):
+def test_search_query_rejects_invalid_parts(kwargs: dict[str, object], error: type[Exception], message: str) -> None:
     """The query is typed and bounded before any adapter sees it."""
     with pytest.raises(error, match=message):
         SearchQuery(**kwargs)
+
+
+def test_write_failed_with_unit_keeps_the_subclass() -> None:
+    """Adding a unit does not rebuild a subclass as the base class."""
+
+    class SpecialWriteFailed(WriteFailed):
+        """A future engine-specific failure."""
+
+    original = SpecialWriteFailed("boom")
+
+    wrapped = original.with_unit("course-1")
+
+    assert isinstance(wrapped, SpecialWriteFailed)
+    assert wrapped.unit == "course-1"
+    assert "course-1" in str(wrapped)
+    assert wrapped.__cause__ is original
+    assert original.with_unit(None) is original
+    assert SpecialWriteFailed("boom", unit="x").with_unit("y").unit == "x"
