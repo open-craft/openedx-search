@@ -39,7 +39,7 @@ class TransportError(AdapterError):
 
     @property
     def retryable(self) -> bool:
-        """Whether the caller may retry the request unchanged."""
+        """Whether the request may be retried unchanged."""
         return self.status is None or self.status == 429 or self.status >= 500
 
 

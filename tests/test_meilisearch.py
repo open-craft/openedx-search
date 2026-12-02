@@ -382,6 +382,65 @@ def test_check_write_skips_a_complete_receipt():
     assert not transport.requests
 
 
+def test_check_writes_batches_pending_tasks():
+    """The window is checked in one request and keeps its order."""
+    transport = FakeTransport(
+        [
+            {
+                "results": [
+                    {"uid": 1, "status": "succeeded", "error": None},
+                    {"uid": 2, "status": "processing", "error": None},
+                ]
+            }
+        ]
+    )
+
+    result = _adapter(transport=transport).check_writes(
+        (WriteReceipt(task_id=1), WriteReceipt(task_id=2))
+    )
+
+    assert result == (WriteReceipt(task_id=1, complete=True), WriteReceipt(task_id=2))
+    assert transport.paths() == [("GET", "/tasks?uids=1,2")]
+
+
+def test_check_writes_returns_complete_receipts_unchanged():
+    """Nothing is requested when every receipt is already complete."""
+    transport = FakeTransport()
+
+    result = _adapter(transport=transport).check_writes(
+        (WriteReceipt(task_id=1, complete=True), WriteReceipt())
+    )
+
+    assert result == (WriteReceipt(task_id=1, complete=True), WriteReceipt())
+    assert not transport.requests
+
+
+def test_check_writes_raises_for_a_failed_task():
+    """A failed task in the window fails the check."""
+    transport = FakeTransport(
+        [{"results": [{"uid": 1, "status": "failed", "error": {"code": "invalid_document"}}]}]
+    )
+
+    with pytest.raises(WriteFailed, match="invalid_document"):
+        _adapter(transport=transport).check_writes((WriteReceipt(task_id=1),))
+
+
+def test_check_writes_raises_for_an_unknown_task():
+    """A task the engine does not know counts as failed."""
+    transport = FakeTransport([{"results": []}])
+
+    with pytest.raises(WriteFailed, match="unknown"):
+        _adapter(transport=transport).check_writes((WriteReceipt(task_id=1),))
+
+
+def test_check_writes_rejects_an_invalid_task_list():
+    """The task list must be an object with a results list."""
+    transport = FakeTransport([{}])
+
+    with pytest.raises(AdapterError, match="invalid task list"):
+        _adapter(transport=transport).check_writes((WriteReceipt(task_id=1),))
+
+
 def test_begin_rebuild_removes_leftovers_and_creates_the_target():
     """Only targets of this index and version are removed; the target is new."""
     target = RebuildTarget(index="studio_content", version=1, generation="gen1")
@@ -425,19 +484,45 @@ def test_begin_rebuild_removes_leftovers_and_creates_the_target():
 def test_commit_rebuild_swaps_the_target_and_deletes_it():
     """The live name keeps the documents; the old copy is discarded."""
     target = RebuildTarget(index="studio_content", version=1, generation="gen1")
-    transport = FakeTransport([{}, {"taskUid": 1}, {"taskUid": 2}])
+    transport = FakeTransport([{}, {"results": []}, {"taskUid": 1}, {"taskUid": 2}])
 
     _adapter(transport=transport).commit_rebuild(target)
 
     assert transport.paths() == [
         ("GET", "/indexes/studio_content"),
+        ("GET", "/tasks?indexUids=studio_content_v1_gen1&statuses=enqueued,processing&limit=1"),
         ("POST", "/swap-indexes"),
         ("GET", "/tasks/1"),
         ("DELETE", "/indexes/studio_content_v1_gen1"),
         ("GET", "/tasks/2"),
     ]
-    assert transport.requests[1][2] == [
+    assert transport.requests[2][2] == [
         {"indexes": ["studio_content", "studio_content_v1_gen1"]},
+    ]
+
+
+def test_commit_rebuild_waits_for_a_pending_target_task(monkeypatch):
+    """The swap waits until the target has no pending tasks."""
+    sleeps = []
+    monkeypatch.setattr("openedx_search.meilisearch.time.sleep", sleeps.append)
+    target = RebuildTarget(index="studio_content", version=1, generation="gen1")
+    transport = FakeTransport(
+        [
+            {},
+            {"results": [{"uid": 9, "status": "processing"}]},
+            {"results": []},
+            {"taskUid": 1},
+            {"taskUid": 2},
+        ]
+    )
+
+    _adapter(transport=transport).commit_rebuild(target)
+
+    assert sleeps == [0.1]
+    assert transport.paths()[:3] == [
+        ("GET", "/indexes/studio_content"),
+        ("GET", "/tasks?indexUids=studio_content_v1_gen1&statuses=enqueued,processing&limit=1"),
+        ("GET", "/tasks?indexUids=studio_content_v1_gen1&statuses=enqueued,processing&limit=1"),
     ]
 
 
@@ -449,6 +534,7 @@ def test_commit_rebuild_creates_the_live_index_when_missing():
             TransportError("missing", status=404),
             {"taskUid": 1},
             {"taskUid": 2},
+            {"results": []},
             {"taskUid": 3},
             {"taskUid": 4},
         ]
@@ -729,3 +815,41 @@ def test_register_resolves_the_adapter():
 
     assert isinstance(adapter, MeilisearchAdapter)
     assert adapter.backend.engine == "meilisearch"
+
+
+def test_check_writes_returns_empty_for_no_receipts():
+    """An empty window costs no request."""
+    transport = FakeTransport()
+
+    assert not _adapter(transport=transport).check_writes(())
+    assert not transport.requests
+
+
+def test_check_writes_keeps_a_complete_receipt_unchanged():
+    """A complete receipt is returned without a lookup of its own."""
+    transport = FakeTransport([{"results": [{"uid": 2, "status": "succeeded", "error": None}]}])
+    complete = WriteReceipt(task_id=1, complete=True)
+
+    result = _adapter(transport=transport).check_writes((complete, WriteReceipt(task_id=2)))
+
+    assert result == (complete, WriteReceipt(task_id=2, complete=True))
+    assert transport.paths() == [("GET", "/tasks?uids=2")]
+
+
+def test_commit_rebuild_rejects_an_invalid_task_list():
+    """The target task list must be an object with a results list."""
+    target = RebuildTarget(index="studio_content", version=1, generation="gen1")
+    transport = FakeTransport([{}, {}])
+
+    with pytest.raises(AdapterError, match="invalid task list"):
+        _adapter(transport=transport).commit_rebuild(target)
+
+
+def test_commit_rebuild_times_out_on_a_pending_target(monkeypatch):
+    """A target whose tasks never finish fails the commit."""
+    monkeypatch.setattr("openedx_search.meilisearch.TASK_TIMEOUT", -1)
+    target = RebuildTarget(index="studio_content", version=1, generation="gen1")
+    transport = FakeTransport([{}, {"results": [{"uid": 9, "status": "processing"}]}])
+
+    with pytest.raises(AdapterError, match="did not finish"):
+        _adapter(transport=transport).commit_rebuild(target)
