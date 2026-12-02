@@ -2,9 +2,8 @@
 Engine adapter contract for openedx-search.
 
 This module is the executable form of ADR 0002's adapter contract. An adapter
-implements one engine; the library will resolve it from ``BackendConfig.engine``
-when the engine adapters land and delegate the operations below. The abstract
-class exists so an engine contribution has one place to see the full surface.
+implements one engine. The abstract class exists so an engine contribution has
+one place to see the full surface.
 """
 
 from __future__ import annotations
@@ -189,7 +188,7 @@ class SearchCredential:
 @dataclass(frozen=True)
 class RebuildTarget:
     """
-    A rebuild target minted by the library for ``begin_rebuild``.
+    A target for one rebuild, passed to ``begin_rebuild``.
 
     ``generation`` is unique to one rebuild and is not the schema version, so a
     second rebuild at the same version never derives the live index's name. That
@@ -218,7 +217,11 @@ class RebuildTarget:
 
 @dataclass(frozen=True)
 class ReconcileResult:
-    """What ``reconcile`` changed for one index."""
+    """
+    What ``reconcile`` applied for one index.
+
+    ``changed`` is false when the adapter left the index alone.
+    """
 
     index: str
     version: int
@@ -261,25 +264,24 @@ class Adapter(ABC):
 
     @abstractmethod
     def validate_schema(self) -> None:
-        """
-        Raise ``UnsupportedSchema`` when the adapter cannot represent ``self.schema``.
-
-        The Django system check calls this for each registration; registration
-        itself never resolves an adapter.
-        """
+        """Raise ``UnsupportedSchema`` when the adapter cannot represent ``self.schema``."""
 
     @abstractmethod
     def reconcile(self) -> ReconcileResult:
-        """Create the index if needed and apply drift-free settings from ``self.schema``."""
+        """
+        Create the index if needed and apply the differences it can fix in place.
+
+        It never reindexes documents, so a schema version change needs
+        ``rebuild``. ``changed`` is true only when it applied something.
+        """
 
     @abstractmethod
     def begin_rebuild(self, target: RebuildTarget) -> None:
         """
         Create and configure ``target`` from ``self.schema``.
 
-        The library mints ``target`` and holds the rebuild lease before this
-        call, so no other rebuild can create or clean a target for this use case
-        at the same time. The adapter removes leftovers with the same index and
+        The target is leased to one rebuild, so no other rebuild can create or
+        clean a target for this use case at the same time. The adapter removes leftovers with the same index and
         version prefix, except ``target`` and the live index: a leftover would
         keep documents deleted after the crash if reused, and the live index
         must never be removed. On Typesense the live index is the collection
@@ -312,6 +314,15 @@ class Adapter(ABC):
     @abstractmethod
     def check_write(self, receipt: WriteReceipt) -> WriteReceipt:
         """Perform one status check; never sleep or retry."""
+
+    def check_writes(self, receipts: Sequence[WriteReceipt]) -> tuple[WriteReceipt, ...]:
+        """
+        Check each receipt once, preserving order.
+
+        The default polls one receipt at a time. An adapter whose engine has a
+        batch task endpoint overrides this to check the batch in one request.
+        """
+        return tuple(self.check_write(receipt) for receipt in receipts)
 
     @abstractmethod
     def search(self, query: Any) -> SearchResult:

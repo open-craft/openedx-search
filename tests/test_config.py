@@ -1,9 +1,18 @@
 """Tests for backend selection from deployment settings."""
 
 import pytest
+from django.core.cache import caches
+from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 
-from openedx_search.config import BackendConfig, BackendNotConfigured, BackendNotFound, get_backend_config
+from openedx_search.config import (
+    BackendConfig,
+    BackendNotConfigured,
+    BackendNotFound,
+    get_backend_config,
+    get_rebuild_cache,
+    get_rebuild_window,
+)
 
 MEILISEARCH = {
     "engine": "meilisearch",
@@ -231,3 +240,36 @@ def test_non_mapping_backend_entry_raises():
     ):
         with pytest.raises(BackendNotFound):
             get_backend_config()
+
+
+def test_rebuild_cache_defaults_to_the_default_alias():
+    """The lease uses the default cache unless configured otherwise."""
+    assert get_rebuild_cache() is caches["default"]
+
+
+def test_rebuild_cache_rejects_an_unknown_alias():
+    """A typo in the alias fails instead of silently using another cache."""
+    with override_settings(OPENEDX_SEARCH_CACHE_ALIAS="missing"):
+        with pytest.raises(ImproperlyConfigured, match="missing"):
+            get_rebuild_cache()
+
+
+def test_rebuild_window_defaults_to_twenty():
+    """The measured Studio window is the default."""
+    assert get_rebuild_window() == 20
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "20"])
+def test_rebuild_window_rejects_invalid_values(value):
+    """The window is a positive integer, not a bool or a string."""
+    with override_settings(OPENEDX_SEARCH_REBUILD_WINDOW=value):
+        with pytest.raises(ImproperlyConfigured, match="positive integer"):
+            get_rebuild_window()
+
+
+@pytest.mark.parametrize("alias", ["", None])
+def test_rebuild_cache_rejects_an_empty_alias(alias):
+    """The alias must be a non-empty string."""
+    with override_settings(OPENEDX_SEARCH_CACHE_ALIAS=alias):
+        with pytest.raises(ImproperlyConfigured, match="cache alias"):
+            get_rebuild_cache()

@@ -9,10 +9,13 @@ to the adapter for the configured backend. The registry helpers in
 
 from __future__ import annotations
 
+import time
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, TypeAlias
+from uuid import uuid4
 
 from .adapters import (
     CredentialScope,
@@ -20,37 +23,52 @@ from .adapters import (
     FilterExpression,
     PrimaryKey,
     RebuildTarget,
+    ReconcileResult,
     SearchCredential,
     SearchResult,
     WriteReceipt,
     get_adapter,
     normalize_filter_expression,
 )
+from .config import REBUILD_LEASE_SECONDS, get_backend_config, get_rebuild_cache, get_rebuild_window
 from .documents import DocumentError, validate_documents
-from .registry import get_registration
+from .registry import get_registration, iter_registrations
 from .schema import document_id_from_key, validate_document_id
 
 __all__ = [
     "CredentialScope",
     "DocumentError",
     "DocumentSource",
+    "IndexStatus",
     "RebuildInProgress",
     "RebuildResult",
+    "ReconcileResult",
+    "SchemaVersionMismatch",
     "SearchCredential",
     "check_write",
     "delete",
     "document_id_from_key",
+    "indexes",
     "mint_credential",
     "rebuild",
+    "reconcile",
     "search",
     "upsert",
 ]
 
 DocumentSource: TypeAlias = Callable[[], Iterable[DocumentBatch]]
 
+_REBUILD_KEY_PREFIX = "openedx_search:rebuild:"
+_REBUILD_POLL_INTERVAL = 0.1
+_REBUILD_MAX_POLL_INTERVAL = 2.0
+
 
 class RebuildInProgress(RuntimeError):
     """A rebuild is already running for the use case."""
+
+
+class SchemaVersionMismatch(RuntimeError):
+    """A writer cannot write its documents to the recorded rebuild target."""
 
 
 @dataclass(frozen=True)
@@ -61,6 +79,95 @@ class RebuildResult:
     documents: int
 
 
+@dataclass(frozen=True)
+class IndexStatus:
+    """One registered use case and its active rebuild, when one exists."""
+
+    use_case: str
+    index: str
+    version: int
+    engine: str
+    backend: str
+    target: RebuildTarget | None = None
+
+
+def _rebuild_key(use_case: str) -> str:
+    """Return the cache key of the use case's rebuild lease."""
+    return f"{_REBUILD_KEY_PREFIX}{use_case}"
+
+
+def _cached_target(use_case: str) -> RebuildTarget | None:
+    """Return the cached target, rejecting a corrupt cache value."""
+    target = get_rebuild_cache().get(_rebuild_key(use_case))
+    if target is not None and not isinstance(target, RebuildTarget):
+        raise RuntimeError("the rebuild cache holds an invalid target")
+    return target
+
+
+def _current_target(use_case: str, version: int) -> RebuildTarget | None:
+    """Return the active rebuild target, rejecting a version the writer cannot join."""
+    target = _cached_target(use_case)
+    if target is None:
+        return None
+    if target.version != version:
+        raise SchemaVersionMismatch(
+            f"rebuild target version {target.version} does not match schema version {version}"
+        )
+    return target
+
+
+def _refresh_lease(cache: Any, key: str, target: RebuildTarget) -> None:
+    """Refresh the lease, failing when another rebuild took it over."""
+    if cache.get(key) != target:
+        raise RebuildInProgress(f"the rebuild lease for {target.index!r} was lost")
+    if not cache.touch(key, REBUILD_LEASE_SECONDS):
+        raise RebuildInProgress(f"the rebuild lease for {target.index!r} was lost")
+
+
+def _replace_pending(adapter: Any, pending: deque[WriteReceipt]) -> None:
+    """Check the window once and keep the receipts that are still pending."""
+    updated = adapter.check_writes(tuple(pending))
+    pending.clear()
+    pending.extend(receipt for receipt in updated if not receipt.complete)
+
+
+def _wait_for_window(
+    adapter: Any,
+    pending: deque[WriteReceipt],
+    *,
+    cache: Any,
+    key: str,
+    target: RebuildTarget,
+    window: int,
+) -> None:
+    """Wait until the window has room for another unconfirmed batch."""
+    interval = _REBUILD_POLL_INTERVAL
+    while len(pending) >= window:
+        _refresh_lease(cache, key, target)
+        _replace_pending(adapter, pending)
+        if len(pending) >= window:
+            time.sleep(interval)
+            interval = min(interval * 2, _REBUILD_MAX_POLL_INTERVAL)
+
+
+def _drain(
+    adapter: Any,
+    pending: deque[WriteReceipt],
+    *,
+    cache: Any,
+    key: str,
+    target: RebuildTarget,
+) -> None:
+    """Wait for every pending receipt before the swap."""
+    interval = _REBUILD_POLL_INTERVAL
+    while pending:
+        _refresh_lease(cache, key, target)
+        _replace_pending(adapter, pending)
+        if pending:
+            time.sleep(interval)
+            interval = min(interval * 2, _REBUILD_MAX_POLL_INTERVAL)
+
+
 def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     """
     Submit one bounded batch of documents for upsert.
@@ -69,8 +176,11 @@ def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     validated against the registration's schema before it reaches the adapter,
     so both engines accept and reject the same documents.
 
-    The rebuild target dual-write lands with the rebuild lifecycle. Until then
-    the batch is submitted to the live index only.
+    During a same-version reindex the batch is also submitted to the rebuild
+    target. A target with a different schema version is a migration, whose
+    writers are stopped; submitting to it raises ``SchemaVersionMismatch``.
+    The returned receipt covers the live index; the rebuild confirms the
+    target's copy before it swaps.
     """
     registration = get_registration(use_case)
     if isinstance(documents, (str, bytes)) or not isinstance(documents, Sequence):
@@ -78,7 +188,12 @@ def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     if not documents:
         raise ValueError("documents must not be empty")
     validate_documents(registration.schema, documents)
-    return get_adapter(registration).upsert(documents)
+    adapter = get_adapter(registration)
+    target = _current_target(use_case, registration.schema.version)
+    receipt = adapter.upsert(documents)
+    if target is not None:
+        adapter.upsert(documents, target=target)
+    return receipt
 
 
 def _normalize_primary_keys(
@@ -112,8 +227,9 @@ def delete(
     filter expression used by search, never a raw engine string.
 
     Exactly one of ``primary_keys`` and ``filter`` is required, and neither may
-    be empty, so a bare call cannot empty an index. The rebuild target
-    dual-write lands with the rebuild lifecycle.
+    be empty, so a bare call cannot empty an index. During a same-version
+    reindex the delete is also submitted to the target; a target with a
+    different version raises ``SchemaVersionMismatch``.
     """
     registration = get_registration(use_case)
     keys = _normalize_primary_keys(primary_keys)
@@ -124,7 +240,12 @@ def delete(
     )
     if (keys is None) == (expression is None):
         raise ValueError("exactly one of primary_keys and filter is required")
-    return get_adapter(registration).delete(primary_keys=keys, filter=expression)
+    adapter = get_adapter(registration)
+    target = _current_target(use_case, registration.schema.version)
+    receipt = adapter.delete(primary_keys=keys, filter=expression)
+    if target is not None:
+        adapter.delete(primary_keys=keys, filter=expression, target=target)
+    return receipt
 
 
 def check_write(use_case: str, receipt: WriteReceipt) -> WriteReceipt:
@@ -147,30 +268,32 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     Rebuild a use case's index from a streamed document source.
 
     ``document_source`` is a zero-argument callable returning an iterator of
-    document batches. It is invoked in the rebuild worker and consumed one
-    batch at a time, so the consumer can page through its database without
-    materializing the corpus. Paging, resumability and progress reporting
-    belong to the source.
+    document batches, consumed one batch at a time, so the consumer can page
+    through its database without materializing the corpus. Paging,
+    resumability and progress reporting belong to the source.
 
     There are two cases. A reindex keeps the schema version, so concurrent
     writes dual-write to the live index and the target and the swap is invisible
-    to readers. A migration changes the version, so the caller must stop every
-    writer first: the target cannot accept the old documents, and the live index
+    to readers. A migration changes the version, so every writer must stop
+    first: the target cannot accept the old documents, and the live index
     cannot accept the new ones.
 
-    The library mints a fresh target, acquires the rebuild lease with one atomic
+    It mints a fresh target, acquires the rebuild lease with one atomic
     ``cache.add``, and only then calls ``begin_rebuild(target)``, so a second
     rebuild fails with ``RebuildInProgress`` before it can clean anything. It
-    confirms each source batch, refreshes the lease between batches, and swaps
-    the target in only after its writes are complete. The target name includes a
+    keeps a bounded window of unconfirmed batches, checks them with the
+    adapter's ``check_writes`` when the window is full, refreshes the lease
+    between batches, drains the window, and only then swaps the target in.
+    ``OPENEDX_SEARCH_REBUILD_WINDOW`` sets the window and defaults to 20, the
+    value measured for the Studio reindex in ADR 0003. The target name includes a
     generation unique to this rebuild. ``begin_rebuild`` removes leftovers with
     the same index and version prefix, except the new target and the live index;
     on Typesense the live index is the collection the alias points at and shares
     the prefix after a swap. A reused target would keep documents deleted after
-    the crash, and the live index must never be removed. The worker checks its
-    lease before committing; a missing or different lease aborts the target. The
-    library releases the lease only when the key still holds its own target. A
-    failure aborts the target.
+    the crash, and the live index must never be removed. Before committing, it
+    checks that the lease still holds its own target; a missing or different
+    lease aborts the target. The lease is released only when the key still holds
+    its own target. A failure aborts the target.
 
     A reindex is not a consistent snapshot. If a write reaches the target
     before the source writes the same document from an older read, the
@@ -178,7 +301,83 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     way if the source yields the deleted document afterwards. A migration has no
     such window because its writers are stopped.
     """
-    raise NotImplementedError("rebuild is implemented with the engine adapters")  # pragma: no cover
+    if not callable(document_source):
+        raise ValueError("document_source must be callable")
+    registration = get_registration(use_case)
+    schema = registration.schema
+    adapter = get_adapter(registration)
+    cache = get_rebuild_cache()
+    key = _rebuild_key(use_case)
+    target = RebuildTarget(
+        index=registration.index,
+        version=schema.version,
+        generation=uuid4().hex,
+    )
+    if not cache.add(key, target, timeout=REBUILD_LEASE_SECONDS):
+        raise RebuildInProgress(f"a rebuild is already running for {use_case!r}")
+
+    pending: deque[WriteReceipt] = deque()
+    documents = 0
+    window = get_rebuild_window()
+    committed = False
+    try:
+        adapter.begin_rebuild(target)
+        for batch in document_source():
+            _refresh_lease(cache, key, target)
+            if isinstance(batch, (str, bytes)) or not isinstance(batch, Sequence):
+                raise ValueError("the document source must yield sequences of mappings")
+            if not batch:
+                continue
+            validate_documents(schema, batch)
+            pending.append(adapter.upsert(batch, target=target))
+            documents += len(batch)
+            _wait_for_window(
+                adapter,
+                pending,
+                cache=cache,
+                key=key,
+                target=target,
+                window=window,
+            )
+        _drain(adapter, pending, cache=cache, key=key, target=target)
+        if cache.get(key) != target:
+            raise RebuildInProgress(f"the rebuild lease for {use_case!r} was taken over")
+        adapter.commit_rebuild(target)
+        committed = True
+        return RebuildResult(target=target, documents=documents)
+    finally:
+        if not committed:
+            adapter.abort_rebuild(target)
+        if cache.get(key) == target:
+            cache.delete(key)
+
+
+def indexes() -> tuple[IndexStatus, ...]:
+    """Return the registered use cases and their active rebuild targets."""
+    statuses = []
+    for registration in iter_registrations():
+        backend = get_backend_config(registration.use_case)
+        statuses.append(
+            IndexStatus(
+                use_case=registration.use_case,
+                index=registration.index,
+                version=registration.schema.version,
+                engine=backend.engine,
+                backend=backend.name,
+                target=_cached_target(registration.use_case),
+            )
+        )
+    return tuple(statuses)
+
+
+def reconcile(use_case: str) -> ReconcileResult:
+    """
+    Create the index if needed and apply the differences it can change in place.
+
+    It does not reindex documents; a schema version change needs ``rebuild``.
+    """
+    registration = get_registration(use_case)
+    return get_adapter(registration).reconcile()
 
 
 def search(use_case: str, query: Any) -> SearchResult:
@@ -206,7 +405,7 @@ def mint_credential(
 
     Returns a :class:`SearchCredential` with the public engine URL, the physical
     index name and the scoped key. The URL can differ from the backend's
-    connection URL, and the index name belongs to the adapter, so the browser
+    connection URL, and the physical index name is not derivable, so the browser
     needs all three rather than a bare key.
     """
     if not isinstance(scope, CredentialScope):

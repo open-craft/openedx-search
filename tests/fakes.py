@@ -30,19 +30,20 @@ class FakeAdapter(Adapter):
     def validate_schema(self) -> None:
         """Accept every schema."""
 
-    def reconcile(self) -> ReconcileResult:  # pragma: no cover - not called by the API tests
-        """Report no change."""
+    def reconcile(self) -> ReconcileResult:
+        """Record the reconcile and report no change."""
+        self.calls.append(("reconcile",))
         return ReconcileResult(index=self.index, version=self.schema.version)
 
-    def begin_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def begin_rebuild(self, target: RebuildTarget) -> None:
         """Record the target creation."""
         self.calls.append(("begin_rebuild", target))
 
-    def commit_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def commit_rebuild(self, target: RebuildTarget) -> None:
         """Record the swap."""
         self.calls.append(("commit_rebuild", target))
 
-    def abort_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def abort_rebuild(self, target: RebuildTarget) -> None:
         """Record the abort."""
         self.calls.append(("abort_rebuild", target))
 

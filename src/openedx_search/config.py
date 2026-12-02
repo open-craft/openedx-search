@@ -13,16 +13,23 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from django.conf import settings
+from django.core.cache import InvalidCacheBackendError, caches
 from django.core.exceptions import ImproperlyConfigured
 
 __all__ = [
     "BackendConfig",
     "BackendNotConfigured",
     "BackendNotFound",
+    "DEFAULT_REBUILD_WINDOW",
+    "REBUILD_LEASE_SECONDS",
     "get_backend_config",
+    "get_rebuild_cache",
+    "get_rebuild_window",
 ]
 
 KNOWN_KEYS = frozenset({"engine", "url", "api_key", "search_api_key", "public_url"})
+DEFAULT_REBUILD_WINDOW = 20
+REBUILD_LEASE_SECONDS = 300
 
 
 class BackendNotConfigured(ImproperlyConfigured):
@@ -135,3 +142,39 @@ def get_backend_config(use_case: str | None = None) -> BackendConfig:
         )
     except ValueError as exc:
         raise BackendNotFound(f"Search backend {name!r}: {exc}") from exc
+
+
+def get_rebuild_cache():
+    """
+    Return the cache shared by the rebuild lease.
+
+    ``OPENEDX_SEARCH_CACHE_ALIAS`` selects it and defaults to ``default``. ADR
+    0002 requires a cache shared by every writer process, so a process-local
+    alias aborts a rebuild instead of corrupting it. Use a dedicated Redis
+    cache; the platform default is memcached, where an eviction loses the lease.
+    """
+    alias = getattr(settings, "OPENEDX_SEARCH_CACHE_ALIAS", "default")
+    if not isinstance(alias, str) or not alias:
+        raise ImproperlyConfigured("OPENEDX_SEARCH_CACHE_ALIAS must be a cache alias")
+    try:
+        return caches[alias]
+    except InvalidCacheBackendError as exc:
+        raise ImproperlyConfigured(
+            f"OPENEDX_SEARCH_CACHE_ALIAS {alias!r} is not a configured cache"
+        ) from exc
+
+
+def get_rebuild_window() -> int:
+    """
+    Return the number of unconfirmed rebuild tasks kept in flight.
+
+    ``OPENEDX_SEARCH_REBUILD_WINDOW`` defaults to 20, the value measured for the
+    Studio reindex in ADR 0003. A value of 1 restores the wait-per-batch
+    behavior.
+    """
+    window = getattr(settings, "OPENEDX_SEARCH_REBUILD_WINDOW", DEFAULT_REBUILD_WINDOW)
+    if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+        raise ImproperlyConfigured(
+            "OPENEDX_SEARCH_REBUILD_WINDOW must be a positive integer"
+        )
+    return window
