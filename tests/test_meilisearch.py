@@ -350,9 +350,11 @@ def test_check_write_reports_an_unfinished_task():
     """One poll returns an incomplete receipt while the task is running."""
     transport = FakeTransport(tasks={7: "processing"})
 
-    receipt = _adapter(transport=transport).check_write(WriteReceipt(task_id=7))
+    receipt = _adapter(transport=transport).check_write(
+        WriteReceipt(task_id=7, unit="course-1")
+    )
 
-    assert receipt == WriteReceipt(task_id=7, complete=False)
+    assert receipt == WriteReceipt(task_id=7, complete=False, unit="course-1")
     assert transport.paths() == [("GET", "/tasks/7")]
 
 
@@ -360,9 +362,11 @@ def test_check_write_completes_a_succeeded_task():
     """A succeeded task marks the receipt complete."""
     transport = FakeTransport()
 
-    receipt = _adapter(transport=transport).check_write(WriteReceipt(task_id=7))
+    receipt = _adapter(transport=transport).check_write(
+        WriteReceipt(task_id=7, unit="course-1")
+    )
 
-    assert receipt == WriteReceipt(task_id=7, complete=True)
+    assert receipt == WriteReceipt(task_id=7, complete=True, unit="course-1")
 
 
 def test_check_write_raises_for_a_failed_task():
@@ -370,8 +374,10 @@ def test_check_write_raises_for_a_failed_task():
     transport = FakeTransport()
     transport.fail(7, "invalid_document")
 
-    with pytest.raises(WriteFailed, match="invalid_document"):
-        _adapter(transport=transport).check_write(WriteReceipt(task_id=7))
+    with pytest.raises(WriteFailed, match="invalid_document") as excinfo:
+        _adapter(transport=transport).check_write(WriteReceipt(task_id=7, unit="course-1"))
+
+    assert excinfo.value.unit == "course-1"
 
 
 def test_check_write_skips_a_complete_receipt():
@@ -398,10 +404,13 @@ def test_check_writes_batches_pending_tasks():
     )
 
     result = _adapter(transport=transport).check_writes(
-        (WriteReceipt(task_id=1), WriteReceipt(task_id=2))
+        (WriteReceipt(task_id=1, unit="course-1"), WriteReceipt(task_id=2, unit="course-2"))
     )
 
-    assert result == (WriteReceipt(task_id=1, complete=True), WriteReceipt(task_id=2))
+    assert result == (
+        WriteReceipt(task_id=1, complete=True, unit="course-1"),
+        WriteReceipt(task_id=2, unit="course-2"),
+    )
     assert transport.paths() == [("GET", "/tasks?uids=1,2")]
 
 
@@ -423,16 +432,24 @@ def test_check_writes_raises_for_a_failed_task():
         [{"results": [{"uid": 1, "status": "failed", "error": {"code": "invalid_document"}}]}]
     )
 
-    with pytest.raises(WriteFailed, match="invalid_document"):
-        _adapter(transport=transport).check_writes((WriteReceipt(task_id=1),))
+    with pytest.raises(WriteFailed, match="invalid_document") as excinfo:
+        _adapter(transport=transport).check_writes(
+            (WriteReceipt(task_id=1, unit="course-1"),)
+        )
+
+    assert excinfo.value.unit == "course-1"
 
 
 def test_check_writes_raises_for_an_unknown_task():
     """A task the engine does not know counts as failed."""
     transport = FakeTransport([{"results": []}])
 
-    with pytest.raises(WriteFailed, match="unknown"):
-        _adapter(transport=transport).check_writes((WriteReceipt(task_id=1),))
+    with pytest.raises(WriteFailed, match="unknown") as excinfo:
+        _adapter(transport=transport).check_writes(
+            (WriteReceipt(task_id=1, unit="course-1"),)
+        )
+
+    assert excinfo.value.unit == "course-1"
 
 
 def test_check_writes_rejects_an_invalid_task_list():
