@@ -35,6 +35,7 @@ from .adapters import (
     RebuildTarget,
     ReconcileResult,
     SearchCredential,
+    SearchQuery,
     SearchResult,
     WriteFailed,
     WriteReceipt,
@@ -225,9 +226,52 @@ class MeilisearchAdapter(Adapter):
             updated.append(_poll_receipt(receipt, task))
         return tuple(updated)
 
-    def search(self, query: Any) -> SearchResult:
-        """Run one search once the query model exists (FAL-4406)."""
-        raise NotImplementedError("Meilisearch search lands with the query API")
+    def search(self, query: SearchQuery) -> SearchResult:
+        """
+        Run one query against the live index.
+
+        The request carries the text, one page and the rendered filter. The
+        page is checked first against the live ``pagination.maxTotalHits`` from
+        ``GET /indexes/{uid}/settings``, which costs one extra request per
+        search, so a window Meilisearch would clamp is rejected instead of
+        returning a short page. ``estimatedTotalHits`` is an estimate, not an
+        exact count, so it is never reported as exact.
+        """
+        max_total_hits = self._max_total_hits(self.index)
+        if query.offset + query.limit > max_total_hits:
+            raise AdapterError(
+                f"Meilisearch index {self.index!r} returns at most {max_total_hits} hits; "
+                f"offset {query.offset} plus limit {query.limit} exceeds it"
+            )
+        payload: dict[str, Any] = {
+            "offset": query.offset,
+            "limit": query.limit,
+        }
+        if query.text:
+            payload["q"] = query.text
+        if query.filters:
+            payload["filter"] = render_filter(query.filters)
+        response = self._transport.request(
+            "POST",
+            f"/indexes/{_quote(self.index)}/search",
+            body=payload,
+        )
+        if not isinstance(response, Mapping):
+            raise AdapterError("Meilisearch returned an invalid search response")
+        total = response.get("estimatedTotalHits")
+        if not _is_nonnegative_int(total):
+            raise AdapterError("Meilisearch returned no estimated total")
+        hits = response.get("hits")
+        if not isinstance(hits, list):
+            raise AdapterError("Meilisearch returned invalid search hits")
+        for hit in hits:
+            if not isinstance(hit, Mapping):
+                raise AdapterError("Meilisearch returned an invalid search hit")
+        return SearchResult(
+            documents=tuple(dict(hit) for hit in hits),
+            total=total,
+            total_is_exact=False,
+        )
 
     def mint_credential(
         self,
@@ -295,6 +339,16 @@ class MeilisearchAdapter(Adapter):
         if not isinstance(settings, Mapping):
             raise AdapterError("Meilisearch returned invalid index settings")
         return settings
+
+    def _max_total_hits(self, uid: str) -> int:
+        """Return the live index's page cap, ``pagination.maxTotalHits``."""
+        pagination = self._settings(uid).get("pagination")
+        max_total_hits = (
+            pagination.get("maxTotalHits") if isinstance(pagination, Mapping) else None
+        )
+        if not _is_nonnegative_int(max_total_hits):
+            raise AdapterError("Meilisearch returned no pagination.maxTotalHits")
+        return max_total_hits
 
     def _update_settings(self, uid: str, settings: Mapping[str, Any]) -> None:
         """Patch the given settings and wait for the task."""
@@ -448,6 +502,11 @@ def _task_id(response: object) -> int:
     if isinstance(task_id, bool) or not isinstance(task_id, int):
         raise AdapterError("Meilisearch did not acknowledge the request with a task")
     return task_id
+
+
+def _is_nonnegative_int(value: object) -> bool:
+    """Return whether the engine sent a count: an int, not a bool, at least zero."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _task_error(task: object) -> str:
