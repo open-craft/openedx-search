@@ -222,7 +222,10 @@ class MeilisearchAdapter(Adapter):
                 continue
             task = tasks.get(receipt.task_id)
             if task is None:
-                raise WriteFailed(f"Meilisearch task {receipt.task_id} is unknown")
+                raise WriteFailed(
+                    f"Meilisearch task {receipt.task_id} is unknown",
+                    unit=receipt.unit,
+                )
             updated.append(_poll_receipt(receipt, task))
         return tuple(updated)
 
@@ -520,12 +523,13 @@ def _poll_receipt(receipt: WriteReceipt, task: object) -> WriteReceipt:
     """Map one task status to a receipt, raising when the write failed."""
     status = task.get("status") if isinstance(task, Mapping) else None
     if status == "succeeded":
-        return WriteReceipt(task_id=receipt.task_id, complete=True)
+        return WriteReceipt(task_id=receipt.task_id, complete=True, unit=receipt.unit)
     if status in ("failed", "canceled"):
         raise WriteFailed(
-            f"Meilisearch task {receipt.task_id} {status} ({_task_error(task)})"
+            f"Meilisearch task {receipt.task_id} {status} ({_task_error(task)})",
+            unit=receipt.unit,
         )
-    return WriteReceipt(task_id=receipt.task_id, complete=False)
+    return WriteReceipt(task_id=receipt.task_id, complete=False, unit=receipt.unit)
 
 
 def _literal(value: FilterValue) -> str:
