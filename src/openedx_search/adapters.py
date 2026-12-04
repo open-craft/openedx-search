@@ -252,7 +252,7 @@ class SearchQuery:
     silently truncates a page.
 
     A term with one value is an equality match, rendered as a one-element IN
-    list (``id IN [x]``). A term with several values is an IN list
+    list (``id IN [x]``); a term with several values is an IN list
     (``id IN [x, y, z]``). Whether ``total`` is exact is an engine property,
     reported in ``SearchResult.total_is_exact``. It is never assumed from a
     successful request.
