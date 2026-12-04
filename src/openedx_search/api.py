@@ -32,6 +32,7 @@ from .registry import get_registration
 from .schema import document_id_from_key, validate_document_id
 
 __all__ = [
+    "DEFAULT_CREDENTIAL_LIFETIME",
     "CredentialScope",
     "DocumentError",
     "DocumentSource",
@@ -49,6 +50,8 @@ __all__ = [
 ]
 
 type DocumentSource = Callable[[], Iterable[DocumentBatch]]
+
+DEFAULT_CREDENTIAL_LIFETIME = timedelta(minutes=30)
 
 
 class RebuildInProgress(RuntimeError):
@@ -206,13 +209,16 @@ def search(use_case: str, query: SearchQuery) -> SearchResult:
 
 
 def mint_credential(
-    use_case: str, scope: CredentialScope, expires_in: timedelta
+    use_case: str,
+    scope: CredentialScope,
+    expires_in: timedelta = DEFAULT_CREDENTIAL_LIFETIME,
 ) -> SearchCredential:
     """
     Mint a scoped, expiring credential for direct frontend queries.
 
     ``scope`` is a :class:`CredentialScope` carrying the tenant filters.
-    ``expires_in`` is the positive lifetime of the credential. The adapter
+    ``expires_in`` is the positive lifetime of the credential; it defaults to
+    :data:`DEFAULT_CREDENTIAL_LIFETIME`, a 30 minute window. The adapter
     converts it to the engine's absolute expiry (Typesense's Unix timestamp,
     Meilisearch's expiry date). The credential is derived locally; no request is
     proxied through Django.

@@ -311,7 +311,9 @@ registration and backend and exposes these functions:
     rebuild(use_case, document_source)                  -> RebuildResult
 
 The consumer functions delegate to the adapter contract in section 3. The
-library adds only the behaviour below.
+library adds only the behaviour below. ``mint_credential`` defaults
+``expires_in`` to :data:`~openedx_search.api.DEFAULT_CREDENTIAL_LIFETIME`, 30
+minutes, so a consumer that omits it still gets a short-lived key.
 
 .. list-table::
    :header-rows: 1
@@ -370,13 +372,14 @@ consumer needs one; adding it extends ``FilterTerm`` rather than the expression
 shape.
 
 ``mint_credential`` takes a ``CredentialScope`` of tenant filters and a
-positive ``expires_in`` lifetime as a ``timedelta``, and returns a
-``SearchCredential``. It is derived locally (Meilisearch tenant tokens,
-Typesense scoped search keys), so Django is not in the search path. The adapter
-converts ``expires_in`` to the engine's absolute expiry (Typesense's Unix
-timestamp, Meilisearch's expiry date). For Typesense the key embeds ``query_by``
-and ``query_by_weights`` from the schema, and deliberately not ``sort_by``:
-embedded parameters cannot be overridden, and the sort is a per-query choice.
+positive ``expires_in`` lifetime as a ``timedelta``, defaulting to 30 minutes,
+and returns a ``SearchCredential``. It is derived locally (Meilisearch tenant
+tokens, Typesense scoped search keys), so Django is not in the search path. The
+adapter converts ``expires_in`` to the engine's absolute expiry (Typesense's
+Unix timestamp, Meilisearch's expiry date). For Typesense the key embeds
+``query_by`` and ``query_by_weights`` from the schema, and deliberately not
+``sort_by``: embedded parameters cannot be overridden, and the sort is a
+per-query choice.
 
 ``SearchCredential`` carries ``url``, ``index_name`` and ``api_key``. A bare key
 is not enough for the browser: ``url`` is the backend's ``public_url``, a

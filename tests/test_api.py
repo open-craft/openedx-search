@@ -16,7 +16,15 @@ from openedx_search.adapters import (
     WriteReceipt,
     register_adapter,
 )
-from openedx_search.api import DocumentError, check_write, delete, mint_credential, search, upsert
+from openedx_search.api import (
+    DEFAULT_CREDENTIAL_LIFETIME,
+    DocumentError,
+    check_write,
+    delete,
+    mint_credential,
+    search,
+    upsert,
+)
 from openedx_search.config import BackendConfig
 from openedx_search.registry import UseCaseNotRegistered, register_use_case
 from tests.fakes import SIMPLE_REGISTRATION, FakeAdapter
@@ -51,6 +59,16 @@ def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
 
     assert credential == SearchCredential(url="http://fake", index_name="simple_index", api_key="key")
     assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(hours=1))
+
+
+def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
+    """The lifetime defaults to a 30 minute window."""
+    scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
+
+    mint_credential("simple", scope)
+
+    assert DEFAULT_CREDENTIAL_LIFETIME == timedelta(minutes=30)
+    assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(minutes=30))
 
 
 @pytest.mark.parametrize(
