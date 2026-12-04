@@ -72,18 +72,18 @@ def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
 
 
 @pytest.mark.parametrize(
-    ("scope", "expires_in", "message"),
+    ("scope", "expires_in", "error", "message"),
     [
-        ((), timedelta(hours=1), "CredentialScope"),
-        (CredentialScope(), 3600, "timedelta"),
-        (CredentialScope(), timedelta(0), "must be positive"),
+        ((), timedelta(hours=1), TypeError, "CredentialScope"),
+        (CredentialScope(), 3600, TypeError, "timedelta"),
+        (CredentialScope(), timedelta(0), ValueError, "must be positive"),
     ],
 )
 def test_mint_credential_rejects_invalid_arguments(
-    fake_adapter: FakeAdapter, scope, expires_in, message
+    fake_adapter: FakeAdapter, scope, expires_in, error, message
 ) -> None:
     """Invalid input fails before the adapter is resolved."""
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(error, match=message):
         mint_credential("simple", scope, expires_in)
 
     assert fake_adapter.calls == []

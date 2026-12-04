@@ -229,9 +229,9 @@ def mint_credential(
     needs all three rather than a bare key.
     """
     if not isinstance(scope, CredentialScope):
-        raise ValueError("scope must be a CredentialScope")
+        raise TypeError("scope must be a CredentialScope")
     if not isinstance(expires_in, timedelta):
-        raise ValueError("expires_in must be a timedelta")
+        raise TypeError("expires_in must be a timedelta")
     if expires_in <= timedelta(0):
         raise ValueError("expires_in must be positive")
     registration = get_registration(use_case)
