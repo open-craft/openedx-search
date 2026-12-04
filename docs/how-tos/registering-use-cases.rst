@@ -64,7 +64,8 @@ every call the library makes. On Meilisearch that includes the ``search`` action
 for ``api.search()``, in addition to the ``settings.get`` the adapter already
 needs to reconcile settings and to check the page limit. ``search_api_key``
 stays optional and unrelated to these calls: it is the parent key for scoped
-tenant credentials.
+tenant credentials. Typesense requires it: the parent of a scoped key must
+allow only ``documents:search``, so ``api_key`` cannot mint one.
 
 Loading registrations
 *********************

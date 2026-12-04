@@ -253,9 +253,7 @@ class SearchQuery:
 
     A term with one value is an equality match, rendered as a one-element IN
     list (``id IN [x]``); a term with several values is an IN list
-    (``id IN [x, y, z]``). Whether ``total`` is exact is an engine property,
-    reported in ``SearchResult.total_is_exact``. It is never assumed from a
-    successful request.
+    (``id IN [x, y, z]``).
     """
 
     text: str = ""
@@ -276,7 +274,13 @@ class SearchQuery:
 
 @dataclass(frozen=True)
 class SearchResult:
-    """Documents and count accuracy from one search."""
+    """
+    Documents and count accuracy from one search.
+
+    ``total`` is the number of matches, and ``total_is_exact`` says whether the
+    engine counted all of them. Whether the count is exact is an engine
+    property, never assumed from a successful request.
+    """
 
     documents: tuple[Document, ...]
     total: int
