@@ -77,10 +77,26 @@ The two terms are alternatives: an org-wide role needs the org term, per-course
 grants need the ids. Org names come from the roles the platform computes, both
 legacy course and content library roles and authz grants.
 
-An empty scope is reserved for global staff, a platform-wide ``course-v1:*`` grant
-or an all-libraries ``lib:*`` grant: a rule naming an index with no filter
-allows every document in it, and ``openedx-search`` cannot tell that case apart.
-Minting checks that the scope's fields are filterable in the registered schema.
+An empty scope allows access to the whole index. Studio passes one only after
+checking whole-index permission: global staff access, an all-libraries
+``lib:*`` grant, or a platform-wide ``course-v1:*`` grant while the global
+course-authoring authz flag is on. With the flag off, that grant is not
+unrestricted: it expands to the override scopes instead, so it does not get an
+empty scope.
+
+Deployed behaviour differs from what this ADR proposes. Today, when an index
+has no grants, ``content/search`` still mints one Meilisearch token, with a
+filter for that index that matches nothing (confirmed live). This ADR instead
+omits that index's credential, including when truncation leaves no grants, so
+the browser has no way to query that index.
+
+Studio declares ``org`` and ``access_id`` filterable. This ADR adds a
+requirement to ADR 0002's ``mint_credential`` contract: reject any scope field
+that the registered schema does not declare filterable. Studio supplies the
+access filter when minting; the filter is bound into the credential and the
+engine always applies it when the browser later submits its query. The
+mint-time validation covers this access filter, not query filters the browser
+sends.
 
 4.2 Credential and boundaries
 =============================
@@ -98,10 +114,10 @@ signs a single Meilisearch tenant token locally, without a call to the engine.
 4.3 Lifetime and size
 =====================
 
-The frontend refreshes about hourly while the user is active, which makes expiry
-failures less likely but not impossible. A refresh does not revoke the token it
-replaces, so with today's seven-day lifetime reduced access stays usable in the
-old scope for up to seven days.
+Studio passes its existing seven-day lifetime explicitly. The frontend
+refreshes about hourly while the user is active. Refreshing does not revoke
+the old credential, so it can still be used for up to seven days after access
+is reduced.
 
 The filter travels inside the token, so Studio includes up to 1000 org names and
 up to 1000 access ids per index (``MAX_ORGS_IN_FILTER`` and
@@ -112,17 +128,13 @@ mean recently accessed courses or recently created content.
 Open Questions
 **************
 
-* **Expiry.** Seven days ships today; the value has to balance the
-  reduced-access window against refresh traffic.
-* **Byte budget and overflow.** The budget, measured on both engines, and the
-  overflow behaviour are unsettled. Truncation must be explicit, deterministic
-  and logged, and must never widen the filter to the whole index; today's 1000
-  has not been measured against that limit.
-* **Frontend rollout.** How long the single-token response keeps working
-  alongside the two-credential one, and which MFE release switches.
-* **Real engines.** Filter size, token size and expired-key behaviour need
-  checking against Meilisearch and Typesense, not estimation (ADR 0001
-  Decision 10).
+* **Byte budget and overflow.** The count caps above still apply. Measure filter
+  and token sizes on Meilisearch and Typesense before setting a byte limit
+  (ADR 0001 Decision 10). The current caps have not been checked against
+  token or header limits. How to handle a scope over the byte limit remains
+  open, including what to drop and whether to tell users their results are
+  partial. Any truncation must be explicit, deterministic and logged, and must
+  never broaden access.
 
 Alternatives Considered
 ***********************
