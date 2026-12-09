@@ -195,13 +195,18 @@ def normalize_filter_expression(
 
 @dataclass(frozen=True)
 class CredentialScope:
-    """Tenant filters for a scoped frontend credential."""
+    """Tenant filters, or explicit whole-index access, for a scoped frontend credential."""
 
     filters: FilterExpression = ()
+    unrestricted: bool = False
 
     def __post_init__(self) -> None:
-        """Validate and freeze the filter groups."""
+        """Validate and freeze the filter groups and the whole-index flag."""
         object.__setattr__(self, "filters", normalize_filter_expression(self.filters))
+        if self.filters and self.unrestricted is not False:
+            raise ValueError("a filtered scope cannot be unrestricted")
+        if not self.filters and self.unrestricted is not True:
+            raise ValueError("a scope needs filters or unrestricted=True")
 
 
 @dataclass(frozen=True)

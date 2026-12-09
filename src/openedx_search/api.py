@@ -216,9 +216,13 @@ def mint_credential(
     expires_in: timedelta = DEFAULT_CREDENTIAL_LIFETIME,
 ) -> SearchCredential:
     """
-    Mint a scoped, expiring credential for direct frontend queries.
+    Mint a credential for direct frontend queries.
 
-    ``scope`` is a :class:`CredentialScope` carrying the tenant filters.
+    ``scope`` is a :class:`CredentialScope`: either the tenant filters or
+    ``unrestricted=True`` for the whole index. Every filter field must be
+    declared and filterable in the registration's schema; ``id`` is always
+    allowed.
+
     ``expires_in`` is the positive lifetime of the credential; it defaults to
     ``DEFAULT_CREDENTIAL_LIFETIME``, a 30 minute window. The library computes
     the absolute expiry once, at whole-second precision, and passes it to the
@@ -239,6 +243,7 @@ def mint_credential(
     if expires_in <= timedelta(0):
         raise ValueError("expires_in must be positive")
     registration = get_registration(use_case)
+    validate_filter_fields(registration.schema, scope.filters)
     expires_at = (datetime.now(UTC) + expires_in).replace(microsecond=0)
     credential = get_adapter(registration).mint_credential(scope, expires_at)
     if credential.expires_at != expires_at:
