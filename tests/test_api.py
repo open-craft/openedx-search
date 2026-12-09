@@ -60,6 +60,23 @@ def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
     assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(hours=1))
 
 
+@pytest.mark.parametrize(
+    ("scope", "expires_in", "error", "message"),
+    [
+        ((), timedelta(hours=1), TypeError, "CredentialScope"),
+        (CredentialScope(unrestricted=True), 3600, TypeError, "timedelta"),
+    ],
+)
+def test_mint_credential_rejects_malformed_arguments(
+    fake_adapter: FakeAdapter, scope, expires_in, error, message
+) -> None:
+    """Wrong types fail before the adapter is resolved."""
+    with pytest.raises(error, match=message):
+        mint_credential("simple", scope, expires_in)
+
+    assert fake_adapter.calls == []
+
+
 def test_mint_credential_rejects_a_nonpositive_lifetime(fake_adapter: FakeAdapter) -> None:
     """Invalid input fails before the adapter is resolved."""
     with pytest.raises(ValueError, match="must be positive"):
