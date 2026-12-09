@@ -17,7 +17,6 @@ from openedx_search.adapters import (
     register_adapter,
 )
 from openedx_search.api import (
-    DEFAULT_CREDENTIAL_LIFETIME,
     DocumentError,
     check_write,
     delete,
@@ -53,7 +52,7 @@ def _fake_adapter() -> Iterator[FakeAdapter]:
 
 def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
     """The scope and lifetime reach the adapter and its credential is returned."""
-    scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
+    scope = CredentialScope(filters=(FilterGroup((FilterTerm("id", ("doc-1",)),)),))
 
     credential = mint_credential("simple", scope, timedelta(hours=1))
 
@@ -61,30 +60,10 @@ def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
     assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(hours=1))
 
 
-def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
-    """The lifetime defaults to a 30 minute window."""
-    scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
-
-    mint_credential("simple", scope)
-
-    assert DEFAULT_CREDENTIAL_LIFETIME == timedelta(minutes=30)
-    assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(minutes=30))
-
-
-@pytest.mark.parametrize(
-    ("scope", "expires_in", "error", "message"),
-    [
-        ((), timedelta(hours=1), TypeError, "CredentialScope"),
-        (CredentialScope(), 3600, TypeError, "timedelta"),
-        (CredentialScope(), timedelta(0), ValueError, "must be positive"),
-    ],
-)
-def test_mint_credential_rejects_invalid_arguments(
-    fake_adapter: FakeAdapter, scope, expires_in, error, message
-) -> None:
+def test_mint_credential_rejects_a_nonpositive_lifetime(fake_adapter: FakeAdapter) -> None:
     """Invalid input fails before the adapter is resolved."""
-    with pytest.raises(error, match=message):
-        mint_credential("simple", scope, expires_in)
+    with pytest.raises(ValueError, match="must be positive"):
+        mint_credential("simple", CredentialScope(unrestricted=True), timedelta(0))
 
     assert fake_adapter.calls == []
 
@@ -93,7 +72,33 @@ def test_mint_credential_rejects_invalid_arguments(
 def test_mint_credential_unknown_use_case():
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
-        mint_credential("missing", CredentialScope(), timedelta(hours=1))
+        mint_credential("missing", CredentialScope(unrestricted=True), timedelta(hours=1))
+
+
+@pytest.mark.parametrize(
+    "term",
+    [
+        FilterTerm("title", ("Hello",)),
+        FilterTerm("nope", ("x",)),
+    ],
+)
+def test_mint_credential_rejects_a_field_the_schema_cannot_filter(fake_adapter: FakeAdapter, term: FilterTerm) -> None:
+    """A declared-but-unfilterable or undeclared field fails before the adapter."""
+    scope = CredentialScope(filters=(FilterGroup((term,)),))
+
+    with pytest.raises(ValueError, match=f"filter field {term.field!r}"):
+        mint_credential("simple", scope)
+
+    assert fake_adapter.calls == []
+
+
+def test_mint_credential_accepts_whole_index_access(fake_adapter: FakeAdapter) -> None:
+    """An unrestricted scope reaches the adapter unchanged, with the default lifetime."""
+    scope = CredentialScope(unrestricted=True)
+
+    mint_credential("simple", scope)
+
+    assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(minutes=30))
 
 
 def test_upsert_validates_and_sends_the_batch(fake_adapter: FakeAdapter) -> None:

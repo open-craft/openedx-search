@@ -215,19 +215,22 @@ def mint_credential(
     expires_in: timedelta = DEFAULT_CREDENTIAL_LIFETIME,
 ) -> SearchCredential:
     """
-    Mint a scoped, expiring credential for direct frontend queries.
+    Mint a credential for direct frontend queries.
 
-    ``scope`` is a :class:`CredentialScope` carrying the tenant filters.
-    ``expires_in`` is the positive lifetime of the credential; it defaults to
-    :data:`DEFAULT_CREDENTIAL_LIFETIME`, a 30 minute window. The adapter
-    converts it to the engine's absolute expiry (Typesense's Unix timestamp,
-    Meilisearch's expiry date). The credential is derived locally; no request is
-    proxied through Django.
+    ``scope`` is a :class:`CredentialScope`: either the tenant filters or
+    ``unrestricted=True`` for the whole index. Every filter field must be
+    declared and filterable in the registration's schema; ``id`` is always
+    allowed.
 
-    Returns a :class:`SearchCredential` with the public engine URL, the physical
-    index name and the scoped key. The URL can differ from the backend's
-    connection URL, and the index name belongs to the adapter, so the browser
-    needs all three rather than a bare key.
+    ``expires_in`` is a positive duration, defaulting to
+    :data:`DEFAULT_CREDENTIAL_LIFETIME`, 30 minutes. The adapter converts it to
+    the engine's absolute expiry (Typesense's Unix timestamp, Meilisearch's
+    expiry date).
+
+    The credential is derived locally, and no request is proxied through
+    Django. The returned :class:`SearchCredential` carries the public engine
+    URL, the physical index name and the scoped key. The URL can differ from
+    the backend's connection URL, and the index name belongs to the adapter.
     """
     if not isinstance(scope, CredentialScope):
         raise TypeError("scope must be a CredentialScope")
@@ -236,4 +239,5 @@ def mint_credential(
     if expires_in <= timedelta(0):
         raise ValueError("expires_in must be positive")
     registration = get_registration(use_case)
+    validate_filter_fields(registration.schema, scope.filters)
     return get_adapter(registration).mint_credential(scope, expires_in)

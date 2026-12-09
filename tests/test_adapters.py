@@ -1,6 +1,7 @@
 """Tests for the adapter contract types."""
 
 from datetime import UTC, datetime
+from typing import cast
 
 import pytest
 
@@ -27,9 +28,10 @@ def test_adapter_exposes_its_registration() -> None:
     assert adapter.schema is STUDIO_COURSE.schema
 
 
-def test_credential_scope_defaults_to_no_filters() -> None:
-    """A scope without tenant filters is valid."""
-    assert not CredentialScope().filters
+def test_credential_scope_needs_filters_or_whole_index_access() -> None:
+    """A scope with neither is refused, so a missing filter cannot mean everything."""
+    with pytest.raises(ValueError, match="needs filters"):
+        CredentialScope()
 
 
 def test_credential_scope_holds_tenant_filters() -> None:
@@ -91,6 +93,20 @@ def test_filter_group_rejects_a_bare_string() -> None:
     """A string would be split into characters, one per term."""
     with pytest.raises(TypeError, match="not a string"):
         FilterGroup("org")  # type: ignore[arg-type]
+
+
+def test_credential_scope_rejects_filters_with_whole_index_access() -> None:
+    """An unrestricted scope cannot also narrow."""
+    group = FilterGroup((FilterTerm("org", ("openedx",)),))
+
+    with pytest.raises(ValueError, match="cannot be unrestricted"):
+        CredentialScope(filters=(group,), unrestricted=True)
+
+
+def test_credential_scope_rejects_a_truthy_non_boolean() -> None:
+    """Only True authorizes the whole index."""
+    with pytest.raises(ValueError, match="needs filters"):
+        CredentialScope(unrestricted=cast(bool, 1))
 
 
 def test_credential_scope_rejects_a_bare_string() -> None:
