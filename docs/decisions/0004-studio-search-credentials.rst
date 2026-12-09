@@ -65,11 +65,11 @@ today.
 ::
 
     per index:
-      ids   = SearchAccess ids for the user     (most recently assigned first, capped)
-      orgs  = orgs covered by the user's roles  (capped)
+      ids   = SearchAccess ids for contexts the user can access  (most recently created first, capped)
+      orgs  = orgs covered by the user's roles                    (capped)
       scope = org IN [orgs] OR access_id IN [ids]
 
-      may search the whole index -> mint with an empty scope
+      may search the whole index -> mint with CredentialScope(unrestricted=True)
       has grants                 -> mint with the scope above
       neither                    -> no credential; CMS omits it
 
@@ -77,18 +77,22 @@ The two terms are alternatives: an org-wide role needs the org term, per-course
 grants need the ids. Org names come from the roles the platform computes, both
 legacy course and content library roles and authz grants.
 
-An empty scope allows access to the whole index. Studio passes one only after
-checking whole-index permission: global staff access, an all-libraries
-``lib:*`` grant, or a platform-wide ``course-v1:*`` grant while the global
-course-authoring authz flag is on. With the flag off, that grant is not
-unrestricted: it expands to the override scopes instead, so it does not get an
-empty scope.
+Studio uses ``CredentialScope(unrestricted=True)`` only after checking
+whole-index permission: global staff access, an all-libraries ``lib:*`` grant, or
+a platform-wide ``course-v1:*`` grant while the global course-authoring authz
+flag is on. With the flag off, that grant is not unrestricted: it expands to the
+override scopes instead, so it does not get an unrestricted scope.
+
+Under the proposed change to ADR 0002, ``CredentialScope`` takes either a
+non-empty filter expression or ``unrestricted=True``. It rejects both together
+and rejects ``CredentialScope()`` so a missing filter cannot grant whole-index
+access.
 
 Deployed behaviour differs from what this ADR proposes. Today, when an index
 has no grants, ``content/search`` still mints one Meilisearch token, with a
 filter for that index that matches nothing (confirmed live). This ADR instead
-omits that index's credential, including when truncation leaves no grants, so
-the browser has no way to query that index.
+omits that index's credential, including when the caps leave no grants, so the
+browser has no way to query that index.
 
 Studio declares ``org`` and ``access_id`` filterable. This ADR adds a
 requirement to ADR 0002's ``mint_credential`` contract: reject any scope field
@@ -114,16 +118,21 @@ signs a single Meilisearch tenant token locally, without a call to the engine.
 4.3 Lifetime and size
 =====================
 
-Studio passes its existing seven-day lifetime explicitly. The frontend
-refreshes about hourly while the user is active. Refreshing does not revoke
-the old credential, so it can still be used for up to seven days after access
-is reduced.
+Studio keeps its current seven-day lifetime by passing it to ``mint_credential``
+explicitly. The library default is unchanged at 30 minutes
+(``DEFAULT_CREDENTIAL_LIFETIME`` in ADR 0002), so a consumer that omits
+``expires_in`` still gets a short-lived key. The frontend refreshes about
+hourly while the user is active. Refreshing does not revoke the old
+credential, so it can still be used for up to seven days after access is
+reduced.
 
 The filter travels inside the token, so Studio includes up to 1000 org names and
 up to 1000 access ids per index (``MAX_ORGS_IN_FILTER`` and
 ``MAX_ACCESS_IDS_IN_FILTER``). When a user has more ids than that, Studio keeps
-the most recently assigned ones. Descending id only proxies recency: it does not
-mean recently accessed courses or recently created content.
+the ids of the most recently created ``SearchAccess`` rows. Descending id only
+proxies row creation order: it says nothing about when a grant was made or
+revoked, and nothing about recently accessed courses or recently created
+content.
 
 Open Questions
 **************
