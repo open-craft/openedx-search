@@ -122,12 +122,19 @@ def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
     [
         ((), timedelta(hours=1), TypeError, "CredentialScope"),
         (CredentialScope(unrestricted=True), 3600, TypeError, "timedelta"),
-        (CredentialScope(unrestricted=True), timedelta(0), ValueError, "must be positive"),
     ],
 )
-def test_mint_credential_rejects_invalid_arguments(
+def test_mint_credential_rejects_malformed_arguments(
     fake_adapter: FakeAdapter, scope, expires_in, error, message
 ) -> None:
+    """Wrong types fail before the adapter is resolved."""
+    with pytest.raises(error, match=message):
+        mint_credential("simple", scope, expires_in)
+
+    assert fake_adapter.calls == []
+
+
+def test_mint_credential_rejects_a_nonpositive_lifetime(fake_adapter: FakeAdapter) -> None:
     """Invalid input fails before the adapter is resolved."""
     with pytest.raises(ValueError, match="must be positive"):
         mint_credential("simple", CredentialScope(unrestricted=True), timedelta(0))
