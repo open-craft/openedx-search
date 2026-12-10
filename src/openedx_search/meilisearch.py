@@ -20,7 +20,7 @@ import hmac
 import json
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
@@ -30,6 +30,7 @@ from .adapters import (
     CredentialScope,
     DocumentBatch,
     FilterExpression,
+    FilterOperator,
     FilterValue,
     PrimaryKey,
     RebuildTarget,
@@ -105,12 +106,8 @@ class MeilisearchAdapter(Adapter):
             ),
             key=lambda entry: (entry[0] is None, entry[0] or 0, entry[1]),
         )
-        filterable = ["id"] + [
-            field.name for field in self.schema.fields if field.capabilities.filterable
-        ]
-        sortable = [
-            field.name for field in self.schema.fields if field.capabilities.sortable
-        ]
+        filterable = ["id"] + [field.name for field in self.schema.fields if field.capabilities.filterable]
+        sortable = [field.name for field in self.schema.fields if field.capabilities.sortable]
         return {
             "searchableAttributes": [entry[2] for entry in searchable],
             "filterableAttributes": list(dict.fromkeys(filterable)),
@@ -129,9 +126,7 @@ class MeilisearchAdapter(Adapter):
             self._require_primary_key(self.index, live_index)
         live = self._settings(self.index)
         desired = self.settings()
-        differences = {
-            name: value for name, value in desired.items() if live.get(name) != value
-        }
+        differences = {name: value for name, value in desired.items() if live.get(name) != value}
         if differences:
             self._update_settings(self.index, differences)
             changed = True
@@ -211,9 +206,7 @@ class MeilisearchAdapter(Adapter):
         if not isinstance(results, list):
             raise AdapterError("Meilisearch returned an invalid task list")
         tasks = {
-            task.get("uid"): task
-            for task in results
-            if isinstance(task, Mapping) and isinstance(task.get("uid"), int)
+            task.get("uid"): task for task in results if isinstance(task, Mapping) and isinstance(task.get("uid"), int)
         }
         updated: list[WriteReceipt] = []
         for receipt in receipts:
@@ -322,9 +315,7 @@ class MeilisearchAdapter(Adapter):
         """Reject an existing index whose primary key is not the declared ``id``."""
         primary_key = index.get("primaryKey")
         if primary_key is not None and primary_key != "id":
-            raise AdapterError(
-                f"index {uid!r} uses primary key {primary_key!r}, expected 'id'"
-            )
+            raise AdapterError(f"index {uid!r} uses primary key {primary_key!r}, expected 'id'")
 
     def _create_index(self, uid: str) -> None:
         """Create the index with the primary key and apply the settings."""
@@ -346,9 +337,7 @@ class MeilisearchAdapter(Adapter):
     def _max_total_hits(self, uid: str) -> int:
         """Return the live index's page cap, ``pagination.maxTotalHits``."""
         pagination = self._settings(uid).get("pagination")
-        max_total_hits = (
-            pagination.get("maxTotalHits") if isinstance(pagination, Mapping) else None
-        )
+        max_total_hits = pagination.get("maxTotalHits") if isinstance(pagination, Mapping) else None
         if not _is_nonnegative_int(max_total_hits):
             raise AdapterError("Meilisearch returned no pagination.maxTotalHits")
         return max_total_hits
@@ -401,9 +390,7 @@ class MeilisearchAdapter(Adapter):
             if not isinstance(results, list):
                 raise AdapterError("Meilisearch returned an invalid index list")
             names.extend(
-                entry["uid"]
-                for entry in results
-                if isinstance(entry, Mapping) and isinstance(entry.get("uid"), str)
+                entry["uid"] for entry in results if isinstance(entry, Mapping) and isinstance(entry.get("uid"), str)
             )
             if len(results) < PAGE_SIZE:
                 return names
@@ -426,8 +413,7 @@ class MeilisearchAdapter(Adapter):
                 raise AdapterError("the tenant token key must allow search")
             return uid
         raise AdapterError(
-            "Meilisearch did not list the tenant token key; use a listed API key "
-            "or configure search_api_key"
+            "Meilisearch did not list the tenant token key; use a listed API key or configure search_api_key"
         )
 
     def _wait_for_index(self, uid: str) -> None:
@@ -460,13 +446,9 @@ class MeilisearchAdapter(Adapter):
             if status == "succeeded":
                 return
             if status in ("failed", "canceled"):
-                raise AdapterError(
-                    f"Meilisearch task {task_id} {status} ({_task_error(task)})"
-                )
+                raise AdapterError(f"Meilisearch task {task_id} {status} ({_task_error(task)})")
             if time.monotonic() > deadline:
-                raise AdapterError(
-                    f"Meilisearch task {task_id} did not finish within {TASK_TIMEOUT:g}s"
-                )
+                raise AdapterError(f"Meilisearch task {task_id} did not finish within {TASK_TIMEOUT:g}s")
             time.sleep(interval)
             interval = min(interval * 2, MAX_POLL_INTERVAL)
 
@@ -475,10 +457,13 @@ def render_filter(expression: FilterExpression) -> str:
     """Render the abstract filter expression in Meilisearch syntax."""
     groups = []
     for group in expression:
-        terms = [
-            f"{term.field} IN [{', '.join(_literal(value) for value in term.values)}]"
-            for term in group.terms
-        ]
+        terms = []
+        for term in group.terms:
+            if term.operator is FilterOperator.IN:
+                values = ", ".join(_literal(value) for value in term.values)
+                terms.append(f"{term.field} IN [{values}]")
+            else:
+                terms.append(f"{term.field} {term.operator.value} {_literal(term.values[0])}")
         groups.append("(" + " OR ".join(terms) + ")")
     return " AND ".join(groups)
 
@@ -552,7 +537,7 @@ def _jsonable(value: Any) -> Any:
 
 def _now() -> datetime:
     """Return the current time in UTC."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _tenant_token(
