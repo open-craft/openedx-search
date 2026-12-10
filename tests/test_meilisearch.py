@@ -4,7 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.test import override_settings
@@ -13,6 +13,7 @@ from openedx_search.adapters import (
     AdapterError,
     CredentialScope,
     FilterGroup,
+    FilterOperator,
     FilterTerm,
     RebuildTarget,
     SearchCredential,
@@ -29,7 +30,7 @@ from openedx_search.schema import Capabilities, Field, FieldType, IndexSchema, S
 from openedx_search.transport import TransportError
 from tests.fixtures import STUDIO_COURSE
 
-MOMENT = datetime(2026, 1, 1, tzinfo=timezone.utc)
+MOMENT = datetime(2026, 1, 1, tzinfo=UTC)
 MOMENT_SECONDS = 1767225600
 TENANT_KEY = "test-key"
 TENANT_UID = "00000000-0000-4000-8000-000000000000"
@@ -101,9 +102,12 @@ def _decode_token(token):
 def _verify_token(token, key):
     """Verify a tenant token signature with its parent key."""
     header, payload, signature = token.split(".")
-    expected = base64.urlsafe_b64encode(
-        hmac.new(key.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest()
-    ).decode("ascii").rstrip("=")
+    expected = (
+        base64
+        .urlsafe_b64encode(hmac.new(key.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest())
+        .decode("ascii")
+        .rstrip("=")
+    )
     assert signature == expected
 
 
@@ -189,9 +193,7 @@ def test_searchable_fields_without_an_order_come_last():
 def test_reconcile_creates_and_configures_a_missing_index():
     """A missing index is created with the primary key and the settings."""
     live = _adapter().settings()
-    transport = FakeTransport(
-        [TransportError("missing", status=404), {"taskUid": 1}, {"taskUid": 2}, live]
-    )
+    transport = FakeTransport([TransportError("missing", status=404), {"taskUid": 1}, {"taskUid": 2}, live])
     adapter = _adapter(transport=transport)
 
     result = adapter.reconcile()
@@ -303,12 +305,10 @@ def test_delete_by_primary_keys_uses_the_batch_endpoint():
 def test_delete_by_filter_renders_the_expression():
     """The abstract expression becomes Meilisearch filter syntax."""
     expression = (
-        FilterGroup(
-            (
-                FilterTerm("org", ("openedx",)),
-                FilterTerm("access_id", (1,)),
-            )
-        ),
+        FilterGroup((
+            FilterTerm("org", ("openedx",)),
+            FilterTerm("access_id", (1,)),
+        )),
     )
     transport = FakeTransport([{"taskUid": 6}])
 
@@ -333,26 +333,33 @@ def test_render_filter_keeps_group_and_term_precedence():
     """Groups are ANDed; terms inside a group are ORed, with typed literals."""
     expression = (
         FilterGroup((FilterTerm("org", ("a", "b")),)),
-        FilterGroup(
-            (
-                FilterTerm("published", (True,)),
-                FilterTerm("modified", (MOMENT,)),
-            )
-        ),
+        FilterGroup((
+            FilterTerm("published", (True,)),
+            FilterTerm("modified", (MOMENT,)),
+        )),
     )
 
-    assert render_filter(expression) == (
-        '(org IN ["a", "b"]) AND (published IN [true] OR modified IN [1767225600])'
+    assert render_filter(expression) == ('(org IN ["a", "b"]) AND (published IN [true] OR modified IN [1767225600])')
+
+
+def test_render_filter_renders_ordered_comparisons():
+    """Ordered terms keep their operator instead of becoming an IN list."""
+    expression = (
+        FilterGroup((
+            FilterTerm("start_date", (MOMENT,), FilterOperator.LE),
+            FilterTerm("score", (10,), FilterOperator.GT),
+            FilterTerm("published", (True,), FilterOperator.EQ),
+        )),
     )
+
+    assert render_filter(expression) == ("(start_date <= 1767225600 OR score > 10 OR published = true)")
 
 
 def test_check_write_reports_an_unfinished_task():
     """One poll returns an incomplete receipt while the task is running."""
     transport = FakeTransport(tasks={7: "processing"})
 
-    receipt = _adapter(transport=transport).check_write(
-        WriteReceipt(task_id=7, unit="course-1")
-    )
+    receipt = _adapter(transport=transport).check_write(WriteReceipt(task_id=7, unit="course-1"))
 
     assert receipt == WriteReceipt(task_id=7, complete=False, unit="course-1")
     assert transport.paths() == [("GET", "/tasks/7")]
@@ -362,9 +369,7 @@ def test_check_write_completes_a_succeeded_task():
     """A succeeded task marks the receipt complete."""
     transport = FakeTransport()
 
-    receipt = _adapter(transport=transport).check_write(
-        WriteReceipt(task_id=7, unit="course-1")
-    )
+    receipt = _adapter(transport=transport).check_write(WriteReceipt(task_id=7, unit="course-1"))
 
     assert receipt == WriteReceipt(task_id=7, complete=True, unit="course-1")
 
@@ -392,20 +397,19 @@ def test_check_write_skips_a_complete_receipt():
 
 def test_check_writes_batches_pending_tasks():
     """The window is checked in one request and keeps its order."""
-    transport = FakeTransport(
-        [
-            {
-                "results": [
-                    {"uid": 1, "status": "succeeded", "error": None},
-                    {"uid": 2, "status": "processing", "error": None},
-                ]
-            }
-        ]
-    )
+    transport = FakeTransport([
+        {
+            "results": [
+                {"uid": 1, "status": "succeeded", "error": None},
+                {"uid": 2, "status": "processing", "error": None},
+            ]
+        }
+    ])
 
-    result = _adapter(transport=transport).check_writes(
-        (WriteReceipt(task_id=1, unit="course-1"), WriteReceipt(task_id=2, unit="course-2"))
-    )
+    result = _adapter(transport=transport).check_writes((
+        WriteReceipt(task_id=1, unit="course-1"),
+        WriteReceipt(task_id=2, unit="course-2"),
+    ))
 
     assert result == (
         WriteReceipt(task_id=1, complete=True, unit="course-1"),
@@ -418,9 +422,7 @@ def test_check_writes_returns_complete_receipts_unchanged():
     """Nothing is requested when every receipt is already complete."""
     transport = FakeTransport()
 
-    result = _adapter(transport=transport).check_writes(
-        (WriteReceipt(task_id=1, complete=True), WriteReceipt())
-    )
+    result = _adapter(transport=transport).check_writes((WriteReceipt(task_id=1, complete=True), WriteReceipt()))
 
     assert result == (WriteReceipt(task_id=1, complete=True), WriteReceipt())
     assert not transport.requests
@@ -428,14 +430,10 @@ def test_check_writes_returns_complete_receipts_unchanged():
 
 def test_check_writes_raises_for_a_failed_task():
     """A failed task in the window fails the check."""
-    transport = FakeTransport(
-        [{"results": [{"uid": 1, "status": "failed", "error": {"code": "invalid_document"}}]}]
-    )
+    transport = FakeTransport([{"results": [{"uid": 1, "status": "failed", "error": {"code": "invalid_document"}}]}])
 
     with pytest.raises(WriteFailed, match="invalid_document") as excinfo:
-        _adapter(transport=transport).check_writes(
-            (WriteReceipt(task_id=1, unit="course-1"),)
-        )
+        _adapter(transport=transport).check_writes((WriteReceipt(task_id=1, unit="course-1"),))
 
     assert excinfo.value.unit == "course-1"
 
@@ -445,9 +443,7 @@ def test_check_writes_raises_for_an_unknown_task():
     transport = FakeTransport([{"results": []}])
 
     with pytest.raises(WriteFailed, match="unknown") as excinfo:
-        _adapter(transport=transport).check_writes(
-            (WriteReceipt(task_id=1, unit="course-1"),)
-        )
+        _adapter(transport=transport).check_writes((WriteReceipt(task_id=1, unit="course-1"),))
 
     assert excinfo.value.unit == "course-1"
 
@@ -464,23 +460,21 @@ def test_begin_rebuild_removes_leftovers_and_creates_the_target():
     """Only targets of this index and version are removed; the target is new."""
     target = RebuildTarget(index="studio_content", version=1, generation="gen1")
     settings = _adapter().settings()
-    transport = FakeTransport(
-        [
-            {
-                "results": [
-                    {"uid": "studio_content_v1_old"},
-                    {"uid": "studio_content_v1_gen1"},
-                    {"uid": "other"},
-                ],
-                "offset": 0,
-                "limit": 1000,
-                "total": 3,
-            },
-            {"taskUid": 1},
-            {"taskUid": 2},
-            {"taskUid": 3},
-        ]
-    )
+    transport = FakeTransport([
+        {
+            "results": [
+                {"uid": "studio_content_v1_old"},
+                {"uid": "studio_content_v1_gen1"},
+                {"uid": "other"},
+            ],
+            "offset": 0,
+            "limit": 1000,
+            "total": 3,
+        },
+        {"taskUid": 1},
+        {"taskUid": 2},
+        {"taskUid": 3},
+    ])
 
     _adapter(transport=transport).begin_rebuild(target)
 
@@ -525,15 +519,13 @@ def test_commit_rebuild_waits_for_a_pending_target_task(monkeypatch):
     sleeps = []
     monkeypatch.setattr("openedx_search.meilisearch.time.sleep", sleeps.append)
     target = RebuildTarget(index="studio_content", version=1, generation="gen1")
-    transport = FakeTransport(
-        [
-            {},
-            {"results": [{"uid": 9, "status": "processing"}]},
-            {"results": []},
-            {"taskUid": 1},
-            {"taskUid": 2},
-        ]
-    )
+    transport = FakeTransport([
+        {},
+        {"results": [{"uid": 9, "status": "processing"}]},
+        {"results": []},
+        {"taskUid": 1},
+        {"taskUid": 2},
+    ])
 
     _adapter(transport=transport).commit_rebuild(target)
 
@@ -548,16 +540,14 @@ def test_commit_rebuild_waits_for_a_pending_target_task(monkeypatch):
 def test_commit_rebuild_creates_the_live_index_when_missing():
     """The first deploy has no live index to swap with, so it is created."""
     target = RebuildTarget(index="studio_content", version=1, generation="gen1")
-    transport = FakeTransport(
-        [
-            TransportError("missing", status=404),
-            {"taskUid": 1},
-            {"taskUid": 2},
-            {"results": []},
-            {"taskUid": 3},
-            {"taskUid": 4},
-        ]
-    )
+    transport = FakeTransport([
+        TransportError("missing", status=404),
+        {"taskUid": 1},
+        {"taskUid": 2},
+        {"results": []},
+        {"taskUid": 3},
+        {"taskUid": 4},
+    ])
 
     _adapter(transport=transport).commit_rebuild(target)
 
@@ -595,12 +585,10 @@ def test_abort_rebuild_deletes_the_target():
 
 def test_search_sends_the_text_page_and_filters():
     """The text, the page and the rendered filter reach the engine in one search."""
-    transport = FakeTransport(
-        [
-            {"pagination": {"maxTotalHits": 1000}},
-            {"hits": [{"id": "doc-1"}], "estimatedTotalHits": 2},
-        ]
-    )
+    transport = FakeTransport([
+        {"pagination": {"maxTotalHits": 1000}},
+        {"hits": [{"id": "doc-1"}], "estimatedTotalHits": 2},
+    ])
     query = SearchQuery(
         text="display name",
         filters=(
@@ -635,12 +623,10 @@ def test_search_sends_the_text_page_and_filters():
 
 def test_search_defaults_to_the_first_page():
     """An empty query sends the default window and neither q nor filter."""
-    transport = FakeTransport(
-        [
-            {"pagination": {"maxTotalHits": 1000}},
-            {"hits": [], "estimatedTotalHits": 0},
-        ]
-    )
+    transport = FakeTransport([
+        {"pagination": {"maxTotalHits": 1000}},
+        {"hits": [], "estimatedTotalHits": 0},
+    ])
 
     result = _adapter(transport=transport).search(SearchQuery())
 
@@ -654,13 +640,11 @@ def test_search_defaults_to_the_first_page():
 
 def test_search_rejects_a_page_beyond_the_live_page_cap():
     """The live maxTotalHits is enforced before the search request."""
-    transport = FakeTransport(
-        [
-            {"pagination": {"maxTotalHits": 100}},
-            {"hits": [{"id": "doc-1"}], "estimatedTotalHits": 100},
-            {"pagination": {"maxTotalHits": 100}},
-        ]
-    )
+    transport = FakeTransport([
+        {"pagination": {"maxTotalHits": 100}},
+        {"hits": [{"id": "doc-1"}], "estimatedTotalHits": 100},
+        {"pagination": {"maxTotalHits": 100}},
+    ])
     adapter = _adapter(transport=transport)
 
     adapter.search(SearchQuery(offset=90, limit=10))
@@ -705,7 +689,7 @@ def test_mint_credential_matches_the_meilisearch_reference(monkeypatch):
     """The token is byte-identical to the official client's output."""
     monkeypatch.setattr(
         "openedx_search.meilisearch._now",
-        lambda: datetime(2026, 12, 31, tzinfo=timezone.utc),
+        lambda: datetime(2026, 12, 31, tzinfo=UTC),
     )
     transport = FakeTransport([_key_page()])
     scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
@@ -724,7 +708,7 @@ def test_mint_credential_without_filters_allows_the_index(monkeypatch):
     """An empty scope searches the whole index but no other index."""
     monkeypatch.setattr(
         "openedx_search.meilisearch._now",
-        lambda: datetime(2027, 1, 1, tzinfo=timezone.utc),
+        lambda: datetime(2027, 1, 1, tzinfo=UTC),
     )
     transport = FakeTransport([_key_page()])
 
@@ -737,7 +721,7 @@ def test_mint_credential_signs_with_the_search_key(monkeypatch):
     """search_api_key is the parent when configured and signs the token."""
     monkeypatch.setattr(
         "openedx_search.meilisearch._now",
-        lambda: datetime(2027, 1, 1, tzinfo=timezone.utc),
+        lambda: datetime(2027, 1, 1, tzinfo=UTC),
     )
     transport = FakeTransport([_key_page(key="search-key")])
     adapter = _tenant_adapter(transport, api_key="write-key", search_api_key="search-key")
@@ -758,19 +742,17 @@ def test_mint_credential_requires_a_listed_key():
 
 def test_mint_credential_skips_other_keys():
     """Only the configured key is used, even when it is not the first entry."""
-    transport = FakeTransport(
-        [
-            {
-                "results": [
-                    {"uid": "other", "key": "other-key", "actions": ["search"], "indexes": ["*"]},
-                    {"uid": TENANT_UID, "key": TENANT_KEY, "actions": ["search"], "indexes": ["*"]},
-                ],
-                "offset": 0,
-                "limit": 1000,
-                "total": 2,
-            }
-        ]
-    )
+    transport = FakeTransport([
+        {
+            "results": [
+                {"uid": "other", "key": "other-key", "actions": ["search"], "indexes": ["*"]},
+                {"uid": TENANT_UID, "key": TENANT_KEY, "actions": ["search"], "indexes": ["*"]},
+            ],
+            "offset": 0,
+            "limit": 1000,
+            "total": 2,
+        }
+    ])
 
     credential = _tenant_adapter(transport).mint_credential(CredentialScope(), timedelta(hours=1))
 
@@ -780,11 +762,11 @@ def test_mint_credential_skips_other_keys():
 def test_mint_credential_expires_after_the_requested_lifetime():
     """The token expiry is the current time plus the requested lifetime."""
     transport = FakeTransport([_key_page()])
-    before = int(datetime.now(timezone.utc).timestamp())
+    before = int(datetime.now(UTC).timestamp())
 
     credential = _tenant_adapter(transport).mint_credential(CredentialScope(), timedelta(hours=1))
 
-    after = int(datetime.now(timezone.utc).timestamp())
+    after = int(datetime.now(UTC).timestamp())
     assert before + 3600 <= _decode_token(credential.api_key)["exp"] <= after + 3600
 
 
@@ -841,9 +823,7 @@ def test_reconcile_waits_for_a_processing_task(monkeypatch):
     sleeps = []
     monkeypatch.setattr("openedx_search.meilisearch.time.sleep", sleeps.append)
     live = _adapter().settings()
-    transport = FakeTransport(
-        [TransportError("missing", status=404), {"taskUid": 1}, {"taskUid": 2}, live]
-    )
+    transport = FakeTransport([TransportError("missing", status=404), {"taskUid": 1}, {"taskUid": 2}, live])
     transport.task_statuses[1] = ["processing", "succeeded"]
 
     result = _adapter(transport=transport).reconcile()
