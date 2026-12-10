@@ -13,13 +13,15 @@ deliberately absent; add them when a consumer needs them.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 
 __all__ = [
     "DOCUMENT_ID_PATTERN",
+    "FINGERPRINT_VERSION",
     "MAX_DOCUMENT_ID_BYTES",
     "Capabilities",
     "Field",
@@ -27,9 +29,15 @@ __all__ = [
     "IndexSchema",
     "SchemaError",
     "Searchable",
+    "declaration_changes",
     "document_id_from_key",
     "validate_document_id",
 ]
+
+# Format version of the canonical declaration that fingerprints hash. Bump it
+# when the canonical form changes, so rows written by an older format are
+# treated as unknown and reseeded instead of as altered declarations.
+FINGERPRINT_VERSION = 1
 
 INDEX_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+\Z")
 FIELD_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\Z")
@@ -319,3 +327,93 @@ class IndexSchema:
             if entry.name == name:
                 return entry
         raise KeyError(name)
+
+    def canonical_declaration(self) -> str:
+        """
+        Return the canonical JSON of the declaration, excluding ``version``.
+
+        The payload covers the schema name and every declared field, including
+        its type, array, required and free-form object flags, and capabilities
+        including the searchable order. Semantically equal capabilities encode
+        the same way: ``searchable=True`` and ``Searchable(order=None)`` both
+        mean searchable with no explicit order. ``version`` is excluded on
+        purpose: bumping it with the same content is a deliberate migration,
+        while a changed digest at the same version is an edit to classify.
+        """
+        fields = []
+        for entry in self.fields:
+            searchable = entry.capabilities.searchable
+            if isinstance(searchable, Searchable):
+                searchable_payload = {"enabled": True, "order": searchable.order}
+            else:
+                searchable_payload = {"enabled": bool(searchable), "order": None}
+            fields.append({
+                "name": entry.name,
+                "type": entry.type.value,
+                "array": entry.array,
+                "additional_properties": entry.additional_properties,
+                "required": entry.required,
+                "capabilities": {
+                    "searchable": searchable_payload,
+                    "filterable": entry.capabilities.filterable,
+                    "facetable": entry.capabilities.facetable,
+                    "sortable": entry.capabilities.sortable,
+                },
+            })
+        payload = {"name": self.name, "fields": fields}
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+    def fingerprint(self) -> str:
+        """Return the SHA-256 digest of :meth:`canonical_declaration`."""
+        return sha256(self.canonical_declaration().encode(), usedforsecurity=False).hexdigest()
+
+
+def declaration_changes(previous: str, current: str) -> tuple[str, ...]:
+    """
+    Return the incompatible differences between two canonical declarations.
+
+    An empty result means the current declaration stays document-compatible with
+    the previous one: it may add optional fields or change capabilities, which
+    affect only index settings. Removing a field, changing an existing field's
+    type, array, required or free-form object flag, or adding a required field
+    needs a schema version bump and a rebuild.
+
+    Callers pass the canonical JSON produced by
+    :meth:`IndexSchema.canonical_declaration`. Raises ``ValueError`` when a
+    declaration is not readable.
+    """
+    old = json.loads(previous)
+    new = json.loads(current)
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        raise ValueError("a declaration must be a JSON object")
+    old_fields = _declared_fields(old)
+    new_fields = _declared_fields(new)
+    changes = []
+    for name in sorted(old_fields):
+        before = old_fields[name]
+        after = new_fields.get(name)
+        if after is None:
+            changes.append(f"field {name!r} was removed")
+            continue
+        for attribute in ("type", "array", "required", "additional_properties"):
+            if before.get(attribute) != after.get(attribute):
+                changes.append(
+                    f"field {name!r} {attribute} changed from {before.get(attribute)!r} to {after.get(attribute)!r}"
+                )
+    for name in sorted(new_fields):
+        if name not in old_fields and new_fields[name].get("required"):
+            changes.append(f"field {name!r} is new and required")
+    return tuple(changes)
+
+
+def _declared_fields(declaration: dict) -> dict[str, dict]:
+    """Index a canonical declaration's fields by name."""
+    fields = declaration.get("fields")
+    if not isinstance(fields, list):
+        raise ValueError("a declaration must have a fields list")
+    by_name = {}
+    for entry in fields:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise ValueError("a declaration field must be an object with a name")
+        by_name[entry["name"]] = entry
+    return by_name

@@ -1,5 +1,8 @@
 """Tests for the engine-neutral schema model."""
 
+from dataclasses import replace
+from hashlib import sha256
+
 import pytest
 
 from openedx_search.schema import (
@@ -11,6 +14,7 @@ from openedx_search.schema import (
     IndexSchema,
     SchemaError,
     Searchable,
+    declaration_changes,
     document_id_from_key,
     validate_document_id,
 )
@@ -25,6 +29,142 @@ def test_course_schema_is_valid() -> None:
     assert STUDIO_COURSE_SCHEMA.field("tags.level3").capabilities.facetable is True
     assert STUDIO_COURSE_SCHEMA.field("content").additional_properties is True
     assert STUDIO_COURSE_SCHEMA.field("access_id").capabilities.filterable is True
+
+
+def test_fingerprint_is_stable_and_ignores_version() -> None:
+    """The digest covers the declaration, not the migration counter."""
+    first = STUDIO_COURSE_SCHEMA.fingerprint()
+    bumped = replace(STUDIO_COURSE_SCHEMA, version=STUDIO_COURSE_SCHEMA.version + 1)
+
+    assert first == bumped.fingerprint()
+    assert len(first) == 64
+    int(first, 16)
+
+
+def test_fingerprint_changes_when_a_field_changes() -> None:
+    """A different declaration at the same version has a different digest."""
+    base = IndexSchema(
+        name="fingerprint",
+        fields=(Field("id", FieldType.STRING, required=True), Field("title")),
+    )
+    changed = IndexSchema(
+        name="fingerprint",
+        fields=(Field("id", FieldType.STRING, required=True), Field("title", required=True)),
+    )
+
+    assert base.fingerprint() != changed.fingerprint()
+
+
+def test_fingerprint_changes_when_a_capability_changes() -> None:
+    """Capabilities are part of the declaration."""
+    base = IndexSchema(
+        name="fingerprint",
+        fields=(Field("id", FieldType.STRING, required=True), Field("title")),
+    )
+    changed = IndexSchema(
+        name="fingerprint",
+        fields=(
+            Field("id", FieldType.STRING, required=True),
+            Field("title", capabilities=Capabilities(sortable=True)),
+        ),
+    )
+
+    assert base.fingerprint() != changed.fingerprint()
+
+
+def _fingerprint_schema(*extra_fields: Field) -> IndexSchema:
+    """Return a small schema with ``id`` and the given extra fields."""
+    return IndexSchema(
+        name="fingerprint",
+        fields=(Field("id", FieldType.STRING, required=True), *extra_fields),
+    )
+
+
+def _declaration_changes(previous: IndexSchema, current: IndexSchema) -> tuple[str, ...]:
+    """Classify a declaration edit."""
+    return declaration_changes(previous.canonical_declaration(), current.canonical_declaration())
+
+
+def test_fingerprint_hashes_the_canonical_declaration() -> None:
+    """The digest is the SHA-256 of the stored canonical form."""
+    declaration = STUDIO_COURSE_SCHEMA.canonical_declaration()
+
+    expected = sha256(declaration.encode(), usedforsecurity=False).hexdigest()
+    assert STUDIO_COURSE_SCHEMA.fingerprint() == expected
+
+
+def test_fingerprint_normalizes_equivalent_searchable_capabilities() -> None:
+    """A boolean and an order-less Searchable mean the same declaration."""
+    as_boolean = _fingerprint_schema(Field("title", capabilities=Capabilities(searchable=True)))
+    as_object = _fingerprint_schema(Field("title", capabilities=Capabilities(searchable=Searchable())))
+
+    assert as_boolean.canonical_declaration() == as_object.canonical_declaration()
+    assert as_boolean.fingerprint() == as_object.fingerprint()
+
+
+def test_fingerprint_covers_the_searchable_order() -> None:
+    """A different ranking order is a different declaration."""
+    first = _fingerprint_schema(Field("title", capabilities=Capabilities(searchable=Searchable(order=1))))
+    second = _fingerprint_schema(Field("title", capabilities=Capabilities(searchable=Searchable(order=2))))
+
+    assert first.fingerprint() != second.fingerprint()
+
+
+def test_declaration_changes_accepts_optional_fields_and_setting_only_edits() -> None:
+    """Adding optional fields or changing capabilities needs no rebuild."""
+    base = _fingerprint_schema(Field("title"))
+    added = _fingerprint_schema(Field("title"), Field("note"))
+    sorted_title = _fingerprint_schema(Field("title", capabilities=Capabilities(sortable=True)))
+    renamed = IndexSchema(name="renamed", fields=base.fields)
+    reordered_previous = _fingerprint_schema(Field("title"), Field("subtitle"))
+    reordered_current = _fingerprint_schema(Field("subtitle"), Field("title"))
+
+    assert not _declaration_changes(base, added)
+    assert not _declaration_changes(base, sorted_title)
+    assert not _declaration_changes(base, renamed)
+    assert not _declaration_changes(reordered_previous, reordered_current)
+
+
+@pytest.mark.parametrize(
+    ("previous", "current", "message"),
+    [
+        (_fingerprint_schema(Field("title")), _fingerprint_schema(), "field 'title' was removed"),
+        (
+            _fingerprint_schema(Field("title")),
+            _fingerprint_schema(Field("title", type=FieldType.INT64)),
+            "field 'title' type changed",
+        ),
+        (
+            _fingerprint_schema(Field("title")),
+            _fingerprint_schema(Field("title", required=True)),
+            "field 'title' required changed",
+        ),
+        (
+            _fingerprint_schema(Field("title")),
+            _fingerprint_schema(Field("title", array=True)),
+            "field 'title' array changed",
+        ),
+        (
+            _fingerprint_schema(Field("meta", type=FieldType.OBJECT)),
+            _fingerprint_schema(Field("meta", type=FieldType.OBJECT, additional_properties=True)),
+            "field 'meta' additional_properties changed",
+        ),
+        (_fingerprint_schema(), _fingerprint_schema(Field("note", required=True)), "field 'note' is new and required"),
+    ],
+)
+def test_declaration_changes_reports_incompatible_edits(previous, current, message) -> None:
+    """The classifier names the edit that needs a version bump and rebuild."""
+    changes = _declaration_changes(previous, current)
+
+    assert len(changes) == 1
+    assert message in changes[0]
+
+
+@pytest.mark.parametrize("declaration", ["not json", "[]", '{"name": "x"}', '{"fields": [{}]}'])
+def test_declaration_changes_rejects_an_unreadable_declaration(declaration) -> None:
+    """A malformed stored declaration raises ``ValueError`` for the caller to handle."""
+    with pytest.raises(ValueError):
+        declaration_changes(declaration, _fingerprint_schema().canonical_declaration())
 
 
 def test_document_id_from_key_is_stable() -> None:

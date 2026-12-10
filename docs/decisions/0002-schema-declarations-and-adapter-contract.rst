@@ -390,34 +390,87 @@ that omits it still gets a short-lived key.
 
 The operator API also exposes ``indexes()`` and ``reconcile(use_case)``. They
 are for maintenance and deployment, not the frontend query path. ``indexes()``
-returns one ``IndexStatus`` per registration with the logical index, schema
-version, backend and active rebuild target. An entry carries an ``error`` when
-its backend or lease cannot be read, and the listing still returns the other
-entries. ``reconcile(use_case)`` creates
-missing indexes, applies the declared settings and returns the adapter's
-``ReconcileResult``; its ``changed`` flag reports whether anything drifted. A
-consumer can wrap both in its own management command or task. ``drift(use_case)``
-returns the adapter's ``IndexDrift`` without changing the index.
+returns one ``IndexStatus`` per registration with the logical index, the
+declared schema version, the applied version and fingerprint, the backend and
+the active rebuild target. An entry carries an ``error`` when its backend, lease
+or applied state cannot be read, and the listing still returns the other
+entries. ``reconcile(use_case)`` creates missing indexes, applies in-place
+settings and document-compatible declaration changes, and returns the adapter's
+``ReconcileResult``; its ``changed`` flag reports whether anything drifted.
+``adopt=True`` seeds the applied state for an index created before that record
+existed, or replaces a row written by an older fingerprint format, only when
+the engine does not report another version. A consumer can wrap these in its
+own management command or task. ``drift(use_case)`` returns an ``IndexDrift``
+without changing anything: it classifies the recorded declaration first and
+asks the adapter for the live settings when the change is compatible or already
+applied.
 
 ``reconcile_all()`` is the deploy step, and the library runs it from
 ``post_migrate``, so every ``migrate`` of the default database reconciles every
 registered index. ``post_migrate`` also fires for ``migrate --database`` of
 another database and from ``flush``, which test teardown calls; the indexes do
 not depend on the database, so the hook ignores those. It
-calls ``validate_schema`` and ``drift`` for each, reconciles a missing,
-drifted or incompatible index, and logs an index that needs a rebuild without
-touching it: the deploy that ships a new version has to succeed before the
-migration's rebuild can run. ``reconcile`` refuses an incompatible index before
-changing anything, and its error says why the change cannot happen in place,
-where the drift report only names what differs. An incompatible index, or a
-change the engine refuses, does not stop
-the others, and once all are handled ``IncompatibleChange`` names every one,
-so ``migrate`` exits non-zero instead of leaving an index silently divergent.
-A deployment without ``OPENEDX_SEARCH_BACKENDS`` has not set up search, and
-the hook does nothing there. Within a deployment that has, a use case that
-selects no backend (no ``OPENEDX_SEARCH_USE_CASE_BACKENDS`` entry and no
+calls ``validate_schema`` and classifies each recorded declaration. A missing,
+drifted or document-compatible index is reconciled, and a compatible declaration
+change is recorded once it applies. A version bump is logged and left for its
+migration's rebuild, because the deploy that ships the new version has to
+succeed before that rebuild can run. An incompatible declaration edit fails the
+deploy and asks for a version bump and rebuild. ``reconcile`` refuses an
+incompatible index before changing anything, and its error says why the change
+cannot happen in place, where the drift report only names what differs. A
+refused index does not stop the others, and once all are handled
+``IncompatibleChange`` names every one, so ``migrate`` exits non-zero instead of
+leaving an index silently divergent. A deployment without
+``OPENEDX_SEARCH_BACKENDS`` has not set up search, and the hook does nothing
+there. Within a deployment that has, a use case that selects no backend (no
+``OPENEDX_SEARCH_USE_CASE_BACKENDS`` entry and no
 ``OPENEDX_SEARCH_DEFAULT_BACKEND``) has search turned off, so its index is
 logged and skipped. A selection naming an undeclared backend still fails.
+
+``SearchIndexState`` records the applied state, one row per use case and
+backend, with the logical index, version, the canonical declaration, its
+fingerprint format version and hash, and the last reconcile time. The authored
+``IndexSchema`` stays in code; the row stores a snapshot of what the library
+applied, not a second editable declaration, and is never used to render
+settings. It is written when an index is created, when a rebuild commits, and
+when a compatible same-version declaration change is applied. A settings-only
+reconcile refreshes the time and leaves the declaration alone. The deploy check
+never writes it, so a deploy cannot claim a version the engine does not serve.
+
+``IndexSchema.canonical_declaration()`` is a canonical JSON form covering the
+schema name and every declared field, including its type, array, required and
+free-form object flags, and capabilities including the searchable order;
+``searchable=True`` and an order-less ``Searchable`` encode alike. ``version``
+is excluded. ``fingerprint()`` is the SHA-256 of that form, and
+``FINGERPRINT_VERSION`` names the format so a future change treats old rows as
+unknown and reseeded instead of altered.
+
+A same-version declaration edit is classified from the stored canonical form.
+Adding optional fields, or changing capabilities that affect only settings, is
+document-compatible: ``reconcile`` applies what the engine can do in place and
+records the new declaration. Removing a field, changing an existing field's
+type, array, required or free-form object flag, or adding a required field is
+incompatible: ``drift`` reports ``SCHEMA_INCOMPATIBLE`` and ``reconcile_all``
+fails the deploy, naming the edits and the version to bump. An edit that is
+document-compatible but that the adapter refuses, such as a Typesense hidden
+companion it cannot backfill, still raises ``IncompatibleChange`` and needs the
+same bump and rebuild. Existing documents do not gain a new optional field; a
+same-version rebuild can backfill them while writers keep dual-writing.
+
+The schema version stays the migration generation. Compatible changes keep it,
+so a later rebuild at that version is a same-version reindex that dual-writes
+and never pauses writers. A version bump marks a migration: the library reports
+``REBUILD_REQUIRED`` and the caller pauses writers before the rebuild. Typesense
+also encodes the version in the collection name behind the alias, so a
+same-version change keeps that name valid.
+
+No usable recorded state for an existing index is ``UNKNOWN``, and
+``reconcile_all`` leaves it alone until an operator seeds it with
+``reconcile(adopt=True)``; a fresh index is ``MISSING`` and is created and
+recorded normally. Meilisearch records no version, so the row is the only
+record there. Typesense also reports a version bump from the alias without the
+row. A row that disagrees with the alias is corrected at the next successful
+commit or adoption.
 
 ``search`` is for maintenance and conformance, not the frontend search path:
 the browser queries the engine directly with a scoped credential, per ADR 0001

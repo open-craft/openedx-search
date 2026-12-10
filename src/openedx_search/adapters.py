@@ -331,12 +331,15 @@ class ReconcileResult:
     """
     What ``reconcile`` applied for one index.
 
-    ``changed`` is false when the adapter left the index alone.
+    ``changed`` is false when the adapter left the index alone. ``created`` is
+    true only when the index did not exist and the adapter created it, so the
+    library knows when to record the applied schema state.
     """
 
     index: str
     version: int
     changed: bool = False
+    created: bool = False
 
 
 class DriftStatus(StrEnum):
@@ -347,6 +350,9 @@ class DriftStatus(StrEnum):
     SETTINGS = "settings"
     REBUILD_REQUIRED = "rebuild_required"
     INCOMPATIBLE = "incompatible"
+    UNKNOWN = "unknown"
+    SCHEMA_INCOMPATIBLE = "schema_incompatible"
+    SCHEMA_COMPATIBLE = "schema_compatible"
 
 
 @dataclass(frozen=True)
@@ -361,6 +367,16 @@ class IndexDrift:
     version matches but ``differences`` cannot change in place, so
     ``reconcile`` raises ``IncompatibleChange``. ``live_version`` is ``None``
     when the index is missing or the engine does not record the version.
+
+    The library adds three statuses of its own. ``UNKNOWN`` means an index
+    exists but no usable applied state is recorded, so its declaration cannot
+    be trusted until an operator seeds it. ``SCHEMA_INCOMPATIBLE`` means the
+    recorded version matches but the declaration changed in a way that cannot
+    be applied in place; the caller must bump the schema version and rebuild,
+    and ``differences`` names the incompatible edits. ``SCHEMA_COMPATIBLE``
+    means the declaration changed in a document-compatible way at the same
+    version and the adapter had nothing to change in place; ``reconcile``
+    applies any engine changes and records the new declaration.
     """
 
     index: str

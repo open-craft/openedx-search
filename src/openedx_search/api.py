@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from django.core.cache.backends.base import BaseCache
 from django.core.exceptions import ImproperlyConfigured
+from django.db import DatabaseError
 
 from .adapters import (
     Adapter,
@@ -50,7 +51,13 @@ from .config import (
 from .documents import DocumentError, validate_documents
 from .filters import validate_filter_fields
 from .registry import get_registration, iter_registrations
-from .schema import document_id_from_key, validate_document_id
+from .schema import (
+    FINGERPRINT_VERSION,
+    declaration_changes,
+    document_id_from_key,
+    validate_document_id,
+)
+from .state import applied_state, record_applied, touch_applied
 
 __all__ = [
     "DEFAULT_CREDENTIAL_LIFETIME",
@@ -144,10 +151,14 @@ class RebuildResult:
 @dataclass(frozen=True)
 class IndexStatus:
     """
-    One registered use case and its active rebuild, when one exists.
+    One registered use case, its applied state and its active rebuild.
 
-    ``error`` is set when the backend or the lease cannot be read for this
-    entry; the other entries are still returned.
+    ``error`` is set when the backend, the lease or the applied state cannot be
+    read for this entry; the other entries are still returned. ``version`` is
+    the registration's declared version; ``applied_version`` is what the last
+    create or rebuild commit recorded. ``fingerprint_matches`` is ``None`` when
+    no state is recorded and otherwise says whether the recorded declaration
+    matches the current one.
     """
 
     use_case: str
@@ -157,6 +168,8 @@ class IndexStatus:
     backend: str
     target: RebuildTarget | None = None
     error: str | None = None
+    applied_version: int | None = None
+    fingerprint_matches: bool | None = None
 
 
 def _rebuild_key(use_case: str) -> str:
@@ -412,7 +425,8 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
         raise TypeError("document_source must be callable")
     registration = get_registration(use_case)
     schema = registration.schema
-    adapter = get_adapter(registration)
+    backend = get_backend_config(use_case)
+    adapter = get_adapter(registration, backend)
     cache = get_rebuild_cache()
     key = _rebuild_key(use_case)
     target = RebuildTarget(
@@ -460,19 +474,21 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
             raise RebuildInProgress(f"the rebuild lease for {use_case!r} was taken over")
         adapter.commit_rebuild(target)
         committed = True
+        record_applied(registration, backend)
         return RebuildResult(target=target, documents=documents)
     finally:
         _finish_rebuild(adapter, target, cache, key, committed=committed)
 
 
 def indexes() -> tuple[IndexStatus, ...]:
-    """Return the registered use cases and their active rebuild targets."""
+    """Return the registered use cases, their applied state and active rebuilds."""
     statuses = []
     for registration in iter_registrations():
         try:
             backend = get_backend_config(registration.use_case)
             target = _cached_target(registration.use_case)
-        except (ImproperlyConfigured, RuntimeError) as exc:
+            state = applied_state(registration, backend)
+        except (ImproperlyConfigured, RuntimeError, DatabaseError) as exc:
             statuses.append(
                 IndexStatus(
                     use_case=registration.use_case,
@@ -492,6 +508,12 @@ def indexes() -> tuple[IndexStatus, ...]:
                 engine=backend.engine,
                 backend=backend.name,
                 target=target,
+                applied_version=None if state is None else state.version,
+                fingerprint_matches=(
+                    None
+                    if state is None or state.fingerprint_version != FINGERPRINT_VERSION
+                    else state.fingerprint == registration.schema.fingerprint()
+                ),
             )
         )
     return tuple(statuses)
@@ -501,23 +523,156 @@ def drift(use_case: str) -> IndexDrift:
     """
     Compare the use case's live index with its schema without changing anything.
 
-    The report says whether the index is in sync, missing, has settings that
-    ``reconcile`` applies in place, serves another schema version and needs a
-    rebuild, or differs in a way the engine cannot change in place.
+    The recorded declaration is checked first, so a version bump and an
+    incompatible same-version edit are reported without asking the engine. A
+    compatible same-version edit is applied in place by ``reconcile``; when the
+    engine has nothing to change the report is ``SCHEMA_COMPATIBLE``.
+    ``UNKNOWN`` means an index exists but no usable applied state is recorded;
+    an operator seeds it by reconciling with ``adopt=True``. Only when the
+    recorded version and declaration match does the adapter compare the live
+    settings.
     """
     registration = get_registration(use_case)
-    return get_adapter(registration).drift()
+    backend = get_backend_config(use_case)
+    return _drift(registration, backend)
 
 
-def reconcile(use_case: str) -> ReconcileResult:
+def _drift(
+    registration,
+    backend,
+    adapter: Adapter | None = None,
+) -> IndexDrift:
+    """Compare one registration against its recorded and live state."""
+    state = applied_state(registration, backend)
+    adapter = adapter or get_adapter(registration, backend)
+    return _drift_state(registration, adapter, state)
+
+
+def _drift_state(registration, adapter: Adapter, state) -> IndexDrift:
+    """Return the drift for one registration and its recorded applied state."""
+    version = registration.schema.version
+    if state is None:
+        return _drift_without_state(registration, adapter)
+    if state.version != version:
+        return IndexDrift(
+            registration.index,
+            version,
+            DriftStatus.REBUILD_REQUIRED,
+            live_version=state.version,
+        )
+    if state.fingerprint_version != FINGERPRINT_VERSION:
+        return _drift_without_state(registration, adapter)
+    compatible = False
+    if state.fingerprint != registration.schema.fingerprint():
+        changes = _declaration_changes(registration, state)
+        if changes is None:
+            return _drift_without_state(registration, adapter)
+        if changes:
+            return IndexDrift(
+                registration.index,
+                version,
+                DriftStatus.SCHEMA_INCOMPATIBLE,
+                differences=changes,
+            )
+        compatible = True
+    report = adapter.drift()
+    if compatible and report.status is DriftStatus.IN_SYNC:
+        return IndexDrift(registration.index, version, DriftStatus.SCHEMA_COMPATIBLE)
+    return report
+
+
+def _drift_without_state(registration, adapter: Adapter) -> IndexDrift:
+    """Use the engine's report when the recorded state cannot be compared."""
+    report = adapter.drift()
+    if report.status in (
+        DriftStatus.MISSING,
+        DriftStatus.REBUILD_REQUIRED,
+        DriftStatus.INCOMPATIBLE,
+    ):
+        return report
+    return IndexDrift(registration.index, registration.schema.version, DriftStatus.UNKNOWN)
+
+
+def _declaration_changes(registration, state) -> tuple[str, ...] | None:
+    """Return incompatible edits, or ``None`` when the recorded declaration is unreadable."""
+    try:
+        return declaration_changes(state.declaration, registration.schema.canonical_declaration())
+    except ValueError:
+        return None
+
+
+def _state_matches(registration, state) -> bool:
+    """Return whether the recorded declaration matches the registration."""
+    return (
+        state is not None
+        and state.version == registration.schema.version
+        and state.fingerprint_version == FINGERPRINT_VERSION
+        and state.fingerprint == registration.schema.fingerprint()
+    )
+
+
+def reconcile(use_case: str, *, adopt: bool = False) -> ReconcileResult:
     """
     Create the index if needed and apply the differences it can change in place.
 
     It does not reindex documents; a schema version change needs ``rebuild``.
-    A difference the engine cannot change in place raises ``IncompatibleChange``.
+    A same-version declaration change is applied when it is document-compatible
+    (new optional fields or changed capabilities) and recorded; an incompatible
+    edit raises ``IncompatibleChange`` naming what changed and asking for a
+    version bump and rebuild. A difference the engine cannot change in place
+    raises ``IncompatibleChange`` too.
+
+    ``adopt=True`` seeds the recorded state for an index that has none, or for a
+    row written by an older fingerprint format. It refuses an engine that
+    reports another version. Do not use it to hide a pending migration or an
+    incompatible declaration change.
     """
     registration = get_registration(use_case)
-    return get_adapter(registration).reconcile()
+    backend = get_backend_config(use_case)
+    adapter = get_adapter(registration, backend)
+    state = applied_state(registration, backend)
+    version = registration.schema.version
+    if state is not None and state.version != version:
+        raise IncompatibleChange(
+            f"index {registration.index!r} serves schema version {state.version}; rebuild it to apply version {version}"
+        )
+    current = registration.schema.fingerprint()
+    unusable = state is not None and (
+        state.fingerprint_version != FINGERPRINT_VERSION
+        or (state.fingerprint != current and _declaration_changes(registration, state) is None)
+    )
+    if state is None or unusable:
+        report = adapter.drift()
+        if adopt:
+            if report.live_version is not None and report.live_version != version:
+                raise IncompatibleChange(
+                    f"index {registration.index!r} serves schema version {report.live_version}; "
+                    f"version {version} cannot be adopted without a rebuild"
+                )
+        elif report.status is not DriftStatus.MISSING:
+            raise IncompatibleChange(
+                f"index {registration.index!r} has no usable recorded schema state; "
+                "reconcile it with adopt=True to seed it"
+            )
+        result = adapter.reconcile()
+        record_applied(registration, backend)
+        return result
+    if state.fingerprint != current:
+        changes = _declaration_changes(registration, state)
+        if changes:
+            raise IncompatibleChange(
+                f"index {registration.index!r} changed incompatibly at schema version {version}: "
+                f"{'; '.join(changes)}; bump the schema version and rebuild"
+            )
+        result = adapter.reconcile()
+        record_applied(registration, backend)
+        return result
+    result = adapter.reconcile()
+    if result.created:
+        record_applied(registration, backend)
+    else:
+        touch_applied(registration, backend)
+    return result
 
 
 def reconcile_all() -> tuple[IndexDrift, ...]:
@@ -525,15 +680,20 @@ def reconcile_all() -> tuple[IndexDrift, ...]:
     Reconcile every registered use case, as a deploy does after ``migrate``.
 
     Each schema is checked with ``validate_schema`` first. An index that is
-    missing or has drifted settings is reconciled. An index serving another
-    schema version is left for its migration's rebuild and logged, because the
-    deploy that ships the new version has to succeed before that rebuild can
-    run. An incompatible index goes to ``reconcile`` too, which refuses it
-    before changing anything and says why, where the drift report only names
-    what differs. An incompatible index, or a change the engine refuses while
-    reconciling, does not stop the others; once every index has been handled,
-    ``IncompatibleChange`` names all of them, so a deploy fails instead of
-    leaving them divergent.
+    missing or has drifted settings is reconciled, and a create records the
+    applied version and declaration. A same-version declaration change that is
+    document-compatible (new optional fields or changed capabilities) is applied
+    in place and recorded. An incompatible one fails the deploy and asks for a
+    version bump and rebuild. A version bump is left for its migration's rebuild
+    and logged, because the deploy that ships the new version has to succeed
+    before that rebuild can run. An index with no usable recorded state, from a
+    deployment that predates the record or with an older fingerprint format, is
+    logged and left alone until an operator seeds it with
+    ``reconcile(adopt=True)``. An incompatible index goes to ``reconcile`` too,
+    which refuses it before changing anything and says why, where the drift
+    report only names what differs. A refused change does not stop the others;
+    once every index has been handled, ``IncompatibleChange`` names all of them,
+    so a deploy fails instead of leaving them divergent.
 
     A use case that selects no backend (no per-use-case override and no
     default) has search turned off, so it is logged and skipped. A selection
@@ -553,23 +713,41 @@ def reconcile_all() -> tuple[IndexDrift, ...]:
                 registration.index,
             )
             continue
-        adapter = get_adapter(registration)
+        backend = get_backend_config(registration.use_case)
+        adapter = get_adapter(registration, backend)
         adapter.validate_schema()
-        report = adapter.drift()
+        state = applied_state(registration, backend)
+        report = _drift_state(registration, adapter, state)
         reports.append(report)
-        if report.status is DriftStatus.REBUILD_REQUIRED:
+        if report.status is DriftStatus.SCHEMA_INCOMPATIBLE:
+            failures.append(
+                f"{report.index} changed incompatibly at schema version {report.version} "
+                f"({'; '.join(report.differences)}); bump the schema version and rebuild"
+            )
+        elif report.status is DriftStatus.REBUILD_REQUIRED:
             log.warning(
                 "Index %s serves schema version %s; rebuild it to apply version %s",
                 report.index,
                 report.live_version,
                 report.version,
             )
-        elif report.status is not DriftStatus.IN_SYNC:
+        elif report.status is DriftStatus.UNKNOWN:
+            log.warning(
+                "Index %s has no usable recorded schema state; reconcile it with adopt=True to seed it",
+                report.index,
+            )
+        elif report.status is DriftStatus.IN_SYNC:
+            touch_applied(registration, backend)
+        else:
             try:
-                adapter.reconcile()
+                result = adapter.reconcile()
             except IncompatibleChange as error:
                 failures.append(str(error))
                 continue
+            if result.created or not _state_matches(registration, state):
+                record_applied(registration, backend)
+            else:
+                touch_applied(registration, backend)
             log.info("Reconciled index %s (%s): %s", report.index, report.status, ", ".join(report.differences))
     if failures:
         raise IncompatibleChange("; ".join(failures))

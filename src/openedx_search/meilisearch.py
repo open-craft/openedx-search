@@ -142,10 +142,12 @@ class MeilisearchAdapter(Adapter):
 
     def reconcile(self) -> ReconcileResult:
         """Create the index when missing and apply settings that drifted."""
+        created = False
         changed = False
         live_index = self._index(self.index)
         if live_index is None:
             self._create_index(self.index)
+            created = True
             changed = True
         elif not _primary_key_matches(live_index):
             raise IncompatibleChange(
@@ -155,7 +157,12 @@ class MeilisearchAdapter(Adapter):
         if differences:
             self._update_settings(self.index, differences)
             changed = True
-        return ReconcileResult(index=self.index, version=self.schema.version, changed=changed)
+        return ReconcileResult(
+            index=self.index,
+            version=self.schema.version,
+            changed=changed,
+            created=created,
+        )
 
     def begin_rebuild(self, target: RebuildTarget) -> None:
         """Remove leftover targets and create an empty target index."""

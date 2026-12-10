@@ -19,5 +19,7 @@ auth.User:
   ".. pii_retirement": "consumer_api"
 contenttypes.ContentType:
   ".. no_pii:": "This model has no PII"
+openedx_search.SearchIndexState:
+  ".. no_pii:": "Records use-case names, index names and schema versions; no user data"
 sessions.Session:
   ".. no_pii:": "This model has no PII"
