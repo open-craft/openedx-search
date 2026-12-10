@@ -5,7 +5,12 @@ from typing import Any
 
 import pytest
 
-from openedx_search.documents import DocumentError, validate_document, validate_documents
+from openedx_search.documents import (
+    DocumentError,
+    validate_document,
+    validate_documents,
+    validate_partial_document,
+)
 from openedx_search.schema import MAX_DOCUMENT_ID_BYTES, Field, FieldType, IndexSchema
 
 SCHEMA = IndexSchema(
@@ -262,3 +267,46 @@ def test_validate_documents_checks_every_document() -> None:
     """One bad document fails the batch."""
     with pytest.raises(DocumentError, match="must be a string"):
         validate_documents(SCHEMA, [_document(), _document(title=1)])
+
+
+def test_partial_document_allows_missing_required_fields() -> None:
+    """A partial update keeps the stored required fields it does not send."""
+    validate_partial_document(SCHEMA, {"id": "doc-1", "count": 2})
+
+
+def test_partial_document_must_be_a_mapping() -> None:
+    """A bare list is not a document."""
+    with pytest.raises(DocumentError, match="must be a mapping"):
+        validate_partial_document(SCHEMA, ["not a document"])
+
+
+def test_partial_document_requires_the_id() -> None:
+    """The primary key is how the update finds the stored document."""
+    with pytest.raises(DocumentError, match="required field 'id' is missing"):
+        validate_partial_document(SCHEMA, {"title": "Hello"})
+
+
+def test_partial_document_rejects_an_unknown_field() -> None:
+    """Only declared fields can be replaced."""
+    with pytest.raises(DocumentError, match="unknown field 'nope'"):
+        validate_partial_document(SCHEMA, {"id": "doc-1", "nope": "x"})
+
+
+def test_partial_document_validates_a_provided_field() -> None:
+    """A field that is present is still checked against its type."""
+    with pytest.raises(DocumentError, match="must be an integer"):
+        validate_partial_document(SCHEMA, {"id": "doc-1", "count": "two"})
+
+
+def test_partial_object_replaces_the_whole_object() -> None:
+    """An object is replaced, so its required children are still required."""
+    with pytest.raises(DocumentError, match="required field 'details.name' is missing"):
+        validate_partial_document(SCHEMA, {"id": "doc-1", "details": {}})
+
+    validate_partial_document(SCHEMA, {"id": "doc-1", "details": {"name": "new"}})
+
+
+def test_partial_document_validates_the_id() -> None:
+    """The primary key must still be engine-safe."""
+    with pytest.raises(DocumentError, match="invalid document id"):
+        validate_partial_document(SCHEMA, {"id": "a:b"})
