@@ -30,6 +30,8 @@ class FakeAdapter(Adapter):
         super().__init__(registration, backend)
         self.calls: list[tuple[Any, ...]] = []
         self.drift_status = DriftStatus.IN_SYNC
+        self.drift_live_version: int | None = None
+        self.reconcile_created = False
 
     def validate_schema(self) -> None:
         """Accept every schema."""
@@ -37,12 +39,22 @@ class FakeAdapter(Adapter):
     def drift(self) -> IndexDrift:
         """Record the comparison and report ``drift_status``."""
         self.calls.append(("drift",))
-        return IndexDrift(index=self.index, version=self.schema.version, status=self.drift_status)
+        return IndexDrift(
+            index=self.index,
+            version=self.schema.version,
+            status=self.drift_status,
+            live_version=self.drift_live_version,
+        )
 
     def reconcile(self) -> ReconcileResult:
-        """Record the reconcile and report no change."""
+        """Record the reconcile and report whether it created the index."""
         self.calls.append(("reconcile",))
-        return ReconcileResult(index=self.index, version=self.schema.version)
+        return ReconcileResult(
+            index=self.index,
+            version=self.schema.version,
+            changed=self.reconcile_created,
+            created=self.reconcile_created,
+        )
 
     def begin_rebuild(self, target: RebuildTarget) -> None:
         """Record the target creation."""

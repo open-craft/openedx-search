@@ -320,12 +320,15 @@ class ReconcileResult:
     """
     What ``reconcile`` applied for one index.
 
-    ``changed`` is false when the adapter left the index alone.
+    ``changed`` is false when the adapter left the index alone. ``created`` is
+    true only when the index did not exist and the adapter created it, so the
+    library knows when to record the applied schema state.
     """
 
     index: str
     version: int
     changed: bool = False
+    created: bool = False
 
 
 class DriftStatus(StrEnum):
@@ -336,6 +339,8 @@ class DriftStatus(StrEnum):
     SETTINGS = "settings"
     REBUILD_REQUIRED = "rebuild_required"
     INCOMPATIBLE = "incompatible"
+    UNKNOWN = "unknown"
+    SCHEMA_CHANGED = "schema_changed"
 
 
 @dataclass(frozen=True)
@@ -350,6 +355,12 @@ class IndexDrift:
     version matches but ``differences`` cannot change in place, so
     ``reconcile`` raises ``IncompatibleChange``. ``live_version`` is ``None``
     when the index is missing or the engine does not record the version.
+
+    The library adds two statuses of its own. ``UNKNOWN`` means an index exists
+    but no applied state is recorded, so its version cannot be trusted until an
+    operator seeds it. ``SCHEMA_CHANGED`` means the recorded version matches but
+    the declaration's fingerprint does not, so the schema was edited without the
+    version bump a migration requires.
     """
 
     index: str

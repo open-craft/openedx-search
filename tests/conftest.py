@@ -6,11 +6,23 @@ from dataclasses import replace
 import pytest
 from django.core.cache import caches
 from django.test import override_settings
+from django.utils import timezone
 
 from openedx_search.adapters import DriftStatus, clear_adapter_registry, register_adapter
 from openedx_search.config import BackendConfig
+from openedx_search.models import SearchIndexState
 from openedx_search.registry import clear_registry, register_use_case
 from tests.fakes import SIMPLE_REGISTRATION, FakeAdapter
+
+# The library adds UNKNOWN and SCHEMA_CHANGED itself; these are the statuses an
+# adapter reports.
+ADAPTER_DRIFT_STATUSES = (
+    DriftStatus.IN_SYNC,
+    DriftStatus.MISSING,
+    DriftStatus.SETTINGS,
+    DriftStatus.REBUILD_REQUIRED,
+    DriftStatus.INCOMPATIBLE,
+)
 
 FAKE_BACKENDS = {
     "default": {"engine": "fake", "url": "http://fake", "api_key": "secret"},
@@ -53,11 +65,20 @@ def fake_adapter():
 
 @pytest.fixture
 def fake_adapters():
-    """Register one use case per drift status, each with its own recording adapter."""
+    """Register one use case per adapter drift status, each with a recording adapter."""
     adapters = {}
-    for status in DriftStatus:
+    for status in ADAPTER_DRIFT_STATUSES:
         registration = replace(SIMPLE_REGISTRATION, use_case=f"uc_{status}", index=f"index_{status}")
         register_use_case(registration)
+        if status is not DriftStatus.MISSING:
+            SearchIndexState.objects.create(
+                use_case=registration.use_case,
+                backend="default",
+                index=registration.index,
+                version=registration.schema.version,
+                fingerprint=registration.schema.fingerprint(),
+                reconciled_at=timezone.now(),
+            )
 
     def factory(registration, backend):
         adapter = adapters.get(registration.use_case)

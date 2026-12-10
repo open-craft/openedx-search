@@ -13,10 +13,11 @@ deliberately absent; add them when a consumer needs them.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 
 __all__ = [
     "DOCUMENT_ID_PATTERN",
@@ -319,3 +320,40 @@ class IndexSchema:
             if entry.name == name:
                 return entry
         raise KeyError(name)
+
+    def fingerprint(self) -> str:
+        """
+        Return a stable digest of the declaration, excluding ``version``.
+
+        The digest covers the schema name and every declared field, including
+        its type, array and required flags, free-form object flag and
+        capabilities. ``version`` is excluded on purpose: bumping it with the
+        same content is a deliberate migration, while a digest that changes at
+        the same version means the declaration was edited without the bump a
+        migration requires.
+        """
+        payload = {
+            "name": self.name,
+            "fields": [
+                {
+                    "name": entry.name,
+                    "type": entry.type.value,
+                    "array": entry.array,
+                    "additional_properties": entry.additional_properties,
+                    "required": entry.required,
+                    "capabilities": {
+                        "searchable": (
+                            {"order": entry.capabilities.searchable.order}
+                            if isinstance(entry.capabilities.searchable, Searchable)
+                            else entry.capabilities.searchable
+                        ),
+                        "filterable": entry.capabilities.filterable,
+                        "facetable": entry.capabilities.facetable,
+                        "sortable": entry.capabilities.sortable,
+                    },
+                }
+                for entry in self.fields
+            ],
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return sha256(canonical.encode(), usedforsecurity=False).hexdigest()

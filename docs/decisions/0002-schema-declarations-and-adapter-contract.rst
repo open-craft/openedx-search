@@ -389,14 +389,18 @@ that omits it still gets a short-lived key.
 
 The operator API also exposes ``indexes()`` and ``reconcile(use_case)``. They
 are for maintenance and deployment, not the frontend query path. ``indexes()``
-returns one ``IndexStatus`` per registration with the logical index, schema
-version, backend and active rebuild target. An entry carries an ``error`` when
-its backend or lease cannot be read, and the listing still returns the other
-entries. ``reconcile(use_case)`` creates
-missing indexes, applies the declared settings and returns the adapter's
-``ReconcileResult``; its ``changed`` flag reports whether anything drifted. A
-consumer can wrap both in its own management command or task. ``drift(use_case)``
-returns the adapter's ``IndexDrift`` without changing the index.
+returns one ``IndexStatus`` per registration with the logical index, the
+declared schema version, the applied version and fingerprint, the backend and
+the active rebuild target. An entry carries an ``error`` when its backend, lease
+or applied state cannot be read, and the listing still returns the other
+entries. ``reconcile(use_case)`` creates missing indexes, applies the declared
+settings and returns the adapter's ``ReconcileResult``; its ``changed`` flag
+reports whether anything drifted. ``adopt=True`` seeds the applied state for an
+index created before that record existed, only when no state is recorded and
+only when the engine does not report another version. A consumer can wrap these
+in its own management command or task. ``drift(use_case)`` returns an
+``IndexDrift`` without changing anything: it checks the applied state first and
+asks the adapter only when the version and fingerprint match.
 
 ``reconcile_all()`` is the deploy step, and the library runs it from
 ``post_migrate``, so every ``migrate`` of the default database reconciles every
@@ -414,6 +418,29 @@ the hook does nothing there. Within a deployment that has, a use case that
 selects no backend (no ``OPENEDX_SEARCH_USE_CASE_BACKENDS`` entry and no
 ``OPENEDX_SEARCH_DEFAULT_BACKEND``) has search turned off, so its index is
 logged and skipped. A selection naming an undeclared backend still fails.
+
+``SearchIndexState`` records the applied state, one row per use case and
+backend, with the logical index, version, fingerprint and the last reconcile
+time. The authored ``IndexSchema`` stays in code; the row records only what the
+library applied, so the single declaration is unchanged. It is written when an
+index is created and when a rebuild commits; a settings-only reconcile refreshes
+the time and leaves version and fingerprint alone. The deploy check never writes
+it, so a deploy cannot claim a version the engine does not serve.
+
+``IndexSchema.fingerprint()`` hashes the declaration (name, fields, types,
+flags, capabilities and searchable order) and excludes ``version``. Bumping the
+version with the same content is a deliberate migration; a fingerprint change at
+the same version means the declaration was edited without the bump a migration
+requires. ``drift`` reports that as ``SCHEMA_CHANGED`` and ``reconcile_all``
+fails the deploy, naming the index and the version to bump. No recorded state
+for an existing index is ``UNKNOWN``, and ``reconcile_all`` leaves it alone
+until an operator seeds it with ``reconcile(adopt=True)``; a fresh index is
+``MISSING`` and is created and recorded normally.
+
+Meilisearch records no version, so the row is the only record there. Typesense
+also encodes the version in the collection name behind the alias, so its
+adapter reports a version bump without the row. A row that disagrees with the
+alias is corrected at the next successful commit or adoption.
 
 ``search`` is for maintenance and conformance, not the frontend search path:
 the browser queries the engine directly with a scoped credential, per ADR 0001

@@ -7,6 +7,7 @@ from datetime import timedelta
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
+from django.utils import timezone
 
 from openedx_search.adapters import (
     CredentialScope,
@@ -14,6 +15,7 @@ from openedx_search.adapters import (
     FilterGroup,
     FilterTerm,
     RebuildTarget,
+    ReconcileResult,
     SearchCredential,
     SearchQuery,
     SearchResult,
@@ -42,9 +44,24 @@ from openedx_search.api import (
     upsert,
 )
 from openedx_search.config import BackendNotFound, get_rebuild_cache
+from openedx_search.models import SearchIndexState
 from openedx_search.registry import UseCaseNotRegistered, register_use_case
 from tests.fakes import SIMPLE_REGISTRATION, FakeAdapter
 from tests.fixtures import STUDIO_COURSE
+
+pytestmark = pytest.mark.django_db
+
+
+def seed_applied(registration=SIMPLE_REGISTRATION, *, version=None, fingerprint=None):
+    """Record an applied state as a create or rebuild commit would."""
+    return SearchIndexState.objects.create(
+        use_case=registration.use_case,
+        backend="default",
+        index=registration.index,
+        version=registration.schema.version if version is None else version,
+        fingerprint=registration.schema.fingerprint() if fingerprint is None else fingerprint,
+        reconciled_at=timezone.now(),
+    )
 
 
 def batch_source(*batches, unit="simple"):
@@ -800,7 +817,8 @@ def test_reconcile_unknown_use_case():
 
 
 def test_drift_delegates(fake_adapter):
-    """The report comes from the use case's adapter and changes nothing."""
+    """With matching applied state the report comes from the adapter."""
+    seed_applied()
     fake_adapter.drift_status = DriftStatus.SETTINGS
 
     report = drift("simple")
@@ -813,6 +831,166 @@ def test_drift_unknown_use_case():
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
         drift("missing")
+
+
+def test_drift_reports_unknown_without_recorded_state(fake_adapter):
+    """An existing index with no record cannot claim a version."""
+    fake_adapter.drift_status = DriftStatus.SETTINGS
+
+    report = drift("simple")
+
+    assert report.status is DriftStatus.UNKNOWN
+    assert fake_adapter.calls == [("drift",)]
+
+
+def test_drift_uses_the_recorded_version_before_the_engine(fake_adapter):
+    """A version mismatch is known from the row, so no engine read is needed."""
+    seed_applied(version=2)
+
+    report = drift("simple")
+
+    assert report.status is DriftStatus.REBUILD_REQUIRED
+    assert report.live_version == 2
+    assert fake_adapter.calls == []
+
+
+def test_drift_reports_a_schema_changed_without_a_version_bump(fake_adapter):
+    """A different fingerprint at the same version is the unbumped edit."""
+    seed_applied(fingerprint="0" * 64)
+
+    report = drift("simple")
+
+    assert report.status is DriftStatus.SCHEMA_CHANGED
+    assert fake_adapter.calls == []
+
+
+def test_drift_trusts_the_engine_when_no_state_is_recorded(fake_adapter):
+    """An engine that knows the live version can still report a rebuild."""
+    fake_adapter.drift_status = DriftStatus.REBUILD_REQUIRED
+    fake_adapter.drift_live_version = 2
+
+    report = drift("simple")
+
+    assert report.status is DriftStatus.REBUILD_REQUIRED
+    assert report.live_version == 2
+
+
+def test_reconcile_records_a_created_index(fake_adapter):
+    """A create records the version and fingerprint the index now serves."""
+    fake_adapter.reconcile_created = True
+
+    reconcile("simple")
+
+    state = SearchIndexState.objects.get()
+    assert (state.use_case, state.backend, state.index) == ("simple", "default", "simple_index")
+    assert (state.version, state.fingerprint) == (1, SIMPLE_REGISTRATION.schema.fingerprint())
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_reconcile_does_not_record_a_settings_only_patch():
+    """A settings patch must not claim an applied version."""
+    reconcile("simple")
+
+    assert not SearchIndexState.objects.exists()
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_reconcile_adopts_an_existing_index():
+    """An operator can seed the state for an index that predates the record."""
+    reconcile("simple", adopt=True)
+
+    assert SearchIndexState.objects.get().version == 1
+
+
+def test_reconcile_refuses_to_adopt_another_version(fake_adapter):
+    """Adoption cannot hide a pending migration."""
+    fake_adapter.drift_live_version = 2
+
+    with pytest.raises(IncompatibleChange, match="cannot be adopted"):
+        reconcile("simple", adopt=True)
+
+    assert not SearchIndexState.objects.exists()
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_reconcile_only_touches_the_recorded_time():
+    """A settings-only reconcile leaves version and fingerprint alone."""
+    state = seed_applied()
+    SearchIndexState.objects.filter(pk=state.pk).update(reconciled_at=timezone.now() - timedelta(days=1))
+
+    reconcile("simple")
+
+    state.refresh_from_db()
+    assert (state.version, state.fingerprint) == (1, SIMPLE_REGISTRATION.schema.fingerprint())
+    assert state.reconciled_at > timezone.now() - timedelta(hours=1)
+
+
+def test_reconcile_all_records_a_created_index(fake_adapter):
+    """The deploy records a fresh index after creating it."""
+    fake_adapter.drift_status = DriftStatus.MISSING
+    fake_adapter.reconcile_created = True
+
+    reconcile_all()
+
+    assert SearchIndexState.objects.get().version == 1
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_reconcile_all_fails_on_a_schema_changed_without_a_version_bump():
+    """An edited declaration at the same version stops the deploy."""
+    seed_applied(fingerprint="0" * 64)
+
+    with pytest.raises(IncompatibleChange, match="without a version bump"):
+        reconcile_all()
+
+
+def test_reconcile_all_leaves_an_unrecorded_index_alone(fake_adapter, caplog):
+    """A rollout does not patch an index whose version it cannot trust."""
+    fake_adapter.drift_status = DriftStatus.SETTINGS
+
+    with caplog.at_level(logging.WARNING, logger="openedx_search.api"):
+        reports = reconcile_all()
+
+    assert reports[0].status is DriftStatus.UNKNOWN
+    assert fake_adapter.calls == [("drift",)]
+    assert "adopt=True" in caplog.text
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_indexes_reports_the_applied_state():
+    """The operator API shows what the last create or commit recorded."""
+    seed_applied()
+
+    status = indexes()[0]
+
+    assert status.applied_version == 1
+    assert status.fingerprint_matches is True
+
+
+def test_search_index_state_names_the_use_case_and_version():
+    """The record has a readable representation for operators."""
+    state = seed_applied()
+
+    assert str(state) == "simple on default: version 1"
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_indexes_flags_a_schema_change():
+    """A fingerprint mismatch is visible without an engine call."""
+    seed_applied(fingerprint="0" * 64)
+
+    status = indexes()[0]
+
+    assert status.applied_version == 1
+    assert status.fingerprint_matches is False
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_rebuild_records_the_committed_version():
+    """A successful swap records the version the live index now serves."""
+    rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert SearchIndexState.objects.get().version == 1
 
 
 def test_reconcile_all_applies_what_changes_in_place_and_fails_on_the_rest(fake_adapters, caplog):
@@ -829,7 +1007,10 @@ def test_reconcile_all_applies_what_changes_in_place_and_fails_on_the_rest(fake_
 
 def test_reconcile_all_returns_the_reports(fake_adapter):
     """Without an incompatible index every report comes back."""
-    register_use_case(replace(SIMPLE_REGISTRATION, use_case="second", index="second_index"))
+    second = replace(SIMPLE_REGISTRATION, use_case="second", index="second_index")
+    register_use_case(second)
+    seed_applied(SIMPLE_REGISTRATION)
+    seed_applied(second)
     fake_adapter.drift_status = DriftStatus.SETTINGS
 
     reports = reconcile_all()
@@ -840,7 +1021,10 @@ def test_reconcile_all_returns_the_reports(fake_adapter):
 
 def test_reconcile_all_continues_past_a_refused_change(fake_adapter, monkeypatch):
     """A change the engine refuses while reconciling does not stop the next index."""
-    register_use_case(replace(SIMPLE_REGISTRATION, use_case="second", index="second_index"))
+    second = replace(SIMPLE_REGISTRATION, use_case="second", index="second_index")
+    register_use_case(second)
+    seed_applied(SIMPLE_REGISTRATION)
+    seed_applied(second)
     fake_adapter.drift_status = DriftStatus.SETTINGS
     outcomes = iter([IncompatibleChange("engine refused title"), None])
 
@@ -849,6 +1033,7 @@ def test_reconcile_all_continues_past_a_refused_change(fake_adapter, monkeypatch
         outcome = next(outcomes)
         if outcome is not None:
             raise outcome
+        return ReconcileResult(index=fake_adapter.index, version=fake_adapter.schema.version)
 
     monkeypatch.setattr(fake_adapter, "reconcile", reconcile_once)
 

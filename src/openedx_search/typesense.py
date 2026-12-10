@@ -298,7 +298,7 @@ class TypesenseAdapter(Adapter):
             name = RebuildTarget(self.index, self.schema.version, uuid.uuid4().hex).name
             self._create_collection(name)
             self._point_alias(name)
-            return replace_changed(result)
+            return replace_changed(result, created=True)
 
         live_version = self._version_of(live)
         if live_version != self.schema.version:
@@ -778,9 +778,14 @@ def register() -> None:
     register_adapter("typesense", TypesenseAdapter, replace=True)
 
 
-def replace_changed(result: ReconcileResult) -> ReconcileResult:
+def replace_changed(result: ReconcileResult, *, created: bool = False) -> ReconcileResult:
     """Return ``result`` marked as changed."""
-    return ReconcileResult(index=result.index, version=result.version, changed=True)
+    return ReconcileResult(
+        index=result.index,
+        version=result.version,
+        changed=True,
+        created=created,
+    )
 
 
 def _field(
