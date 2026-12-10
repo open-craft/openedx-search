@@ -14,7 +14,13 @@ from typing import Any
 
 from .schema import Field, FieldType, IndexSchema, validate_document_id
 
-__all__ = ["DocumentError", "validate_document", "validate_documents"]
+__all__ = [
+    "DocumentError",
+    "validate_document",
+    "validate_documents",
+    "validate_partial_document",
+    "validate_partial_documents",
+]
 
 # Signed ranges of the declared integer types. A Python int is unbounded, but
 # the engines narrow or reject out-of-range values differently, so the library
@@ -46,6 +52,32 @@ def validate_document(schema: IndexSchema, document: Mapping[str, Any]) -> None:
         raise DocumentError(f"{_label(document)}: {exc}") from exc
 
 
+def validate_partial_documents(schema: IndexSchema, documents: Sequence[Mapping[str, Any]]) -> None:
+    """Validate every partial document in one bounded batch."""
+    for document in documents:
+        validate_partial_document(schema, document)
+
+
+def validate_partial_document(schema: IndexSchema, document: Mapping[str, Any]) -> None:
+    """
+    Validate one partial document: ``id`` plus only the changed fields.
+
+    A top-level required field may be omitted because the stored document
+    already has it. A field that is present is validated in full; an object
+    replaces the stored object rather than deep-merging, so its required
+    children are still required.
+    """
+    if not isinstance(document, Mapping):
+        raise DocumentError("a document must be a mapping")
+    schema_fields_by_name = {field.name: field for field in schema.fields}
+    try:
+        if "id" not in document:
+            raise DocumentError("required field 'id' is missing")
+        _validate_object(schema_fields_by_name, document, prefix="", require_required=False)
+    except DocumentError as exc:
+        raise DocumentError(f"{_label(document)}: {exc}") from exc
+
+
 def _label(document: Mapping[str, Any]) -> str:
     """
     Get a human readable label for a document, including its ID string if available.
@@ -63,6 +95,7 @@ def _validate_object(
     obj: Mapping[str, Any],
     *,
     prefix: str,
+    require_required: bool = True,
 ) -> None:
     """Validate one object level, including required children and free-form keys."""
     parent_name = prefix[:-1] if prefix else None
@@ -93,7 +126,8 @@ def _validate_object(
             inside_object_array=parent_is_object_array,
         )
 
-    _validate_required(schema_fields_by_name, obj, prefix=prefix)
+    if require_required:
+        _validate_required(schema_fields_by_name, obj, prefix=prefix)
     if prefix == "":
         try:
             validate_document_id(obj.get("id"))

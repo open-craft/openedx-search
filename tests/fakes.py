@@ -53,6 +53,16 @@ class FakeAdapter(Adapter):
         self.calls.append(("upsert", tuple(documents), target))
         return WriteReceipt(complete=True)
 
+    def partial_update(
+        self,
+        documents: DocumentBatch,
+        *,
+        require_existing: bool = True,
+    ) -> WriteReceipt:
+        """Record the partial batch."""
+        self.calls.append(("partial_update", tuple(documents), require_existing))
+        return WriteReceipt(complete=True)
+
     def delete(
         self,
         primary_keys=None,

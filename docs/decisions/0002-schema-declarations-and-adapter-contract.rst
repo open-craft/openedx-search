@@ -155,6 +155,7 @@ Each adapter implements ``openedx_search.adapters.Adapter``:
     commit_rebuild(target)                                 -> None
     abort_rebuild(target)                                  -> None
     upsert(documents, target=None)                         -> WriteReceipt
+    partial_update(documents)                              -> WriteReceipt
     delete(primary_keys=None, *, filter=None, target=None) -> WriteReceipt
     check_write(receipt)                                   -> WriteReceipt
     check_writes(receipts)                                 -> tuple[WriteReceipt, ...]
@@ -272,6 +273,20 @@ neither may be empty, so a bare ``delete()`` cannot empty an index. Primary keys
 are checked against the same id rule before they reach the adapter. Both methods
 accept an optional ``target`` so the library can submit to a rebuild target.
 
+``partial_update`` sends ``id`` plus only the fields to replace. A top-level
+field replaces the stored field, and an object replaces the stored object
+rather than deep-merging it, so an object still has its required children.
+By default every document must already exist. ``require_existing=False`` lets
+an engine create a missing document from the partial fields and skips the
+Meilisearch check; only use it when every document is known to exist.
+Meilisearch's update endpoint would create a missing document, so by default
+its adapter checks the batch first and raises ``WriteFailed`` when an id is
+missing; the check is not atomic, so a document deleted between the check and
+the write can still be recreated. Typesense's
+``update`` action reports a missing document instead. A partial update is
+rejected while a rebuild is active, because the target may not contain the
+document yet, so it never dual-writes.
+
 ``check_write(receipt)`` performs one status check and returns an updated
 receipt, raising ``WriteFailed`` when the engine reports a failure. It never
 sleeps or retries; scheduling and backoff belong to the indexing worker, per
@@ -316,6 +331,7 @@ registration and backend and exposes these functions:
     search(use_case, query)                             -> SearchResult
     mint_credential(use_case, scope, expires_in)        -> SearchCredential
     upsert(use_case, documents)                         -> WriteReceipt
+    partial_update(use_case, documents)                 -> WriteReceipt
     delete(use_case, primary_keys=None, *, filter=None) -> WriteReceipt
     check_write(use_case, receipt)                      -> WriteReceipt
     rebuild(use_case, document_source)                  -> RebuildResult
@@ -341,6 +357,10 @@ that omits it still gets a short-lived key.
      - ``upsert``
      - one bounded batch (a sequence); validate every document; dual-write
        during rebuild
+   * - ``partial_update``
+     - ``partial_update``
+     - one bounded batch (a sequence); require ``id``; validate the fields
+       present; reject during rebuild; optional existence check
    * - ``delete``
      - ``delete``
      - normalize ``primary_keys``; exactly one form; validate filter fields;

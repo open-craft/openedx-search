@@ -29,6 +29,7 @@ from openedx_search.api import (
     delete,
     indexes,
     mint_credential,
+    partial_update,
     rebuild,
     reconcile,
     search,
@@ -125,6 +126,72 @@ def test_upsert_unknown_use_case() -> None:
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
         upsert("missing", [{"id": "doc-1", "title": "Hello"}])
+
+
+def test_partial_update_delegates_the_batch(fake_adapter: FakeAdapter) -> None:
+    """The partial batch reaches the adapter unchanged."""
+    receipt = partial_update("simple", [{"id": "doc-1", "title": "B"}])
+
+    assert receipt.complete
+    assert fake_adapter.calls == [("partial_update", ({"id": "doc-1", "title": "B"},), True)]
+
+
+def test_partial_update_allows_missing_required_fields(fake_adapter: FakeAdapter) -> None:
+    """The stored document keeps the required fields the caller does not send."""
+    partial_update("simple", [{"id": "doc-1"}])
+
+    assert fake_adapter.calls == [("partial_update", ({"id": "doc-1"},), True)]
+
+
+def test_partial_update_can_skip_the_existence_check(fake_adapter: FakeAdapter) -> None:
+    """The caller can opt out of the engine's existence requirement."""
+    partial_update("simple", [{"id": "doc-1"}], require_existing=False)
+
+    assert fake_adapter.calls == [("partial_update", ({"id": "doc-1"},), False)]
+
+
+def test_partial_update_rejects_a_non_bool_require_existing(fake_adapter: FakeAdapter) -> None:
+    """The flag is a boolean, not a truthy string."""
+    with pytest.raises(TypeError, match="require_existing"):
+        partial_update("simple", [{"id": "doc-1"}], require_existing="yes")
+
+    assert fake_adapter.calls == []
+
+
+def test_partial_update_rejects_invalid_documents(fake_adapter: FakeAdapter) -> None:
+    """A partial document still validates the fields it sends."""
+    with pytest.raises(DocumentError, match="unknown field 'nope'"):
+        partial_update("simple", [{"id": "doc-1", "nope": "x"}])
+
+    assert fake_adapter.calls == []
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_partial_update_requires_a_batch() -> None:
+    """A string is not a batch, and an empty batch is rejected."""
+    with pytest.raises(TypeError, match="sequence"):
+        partial_update("simple", "not a batch")
+    with pytest.raises(ValueError, match="not be empty"):
+        partial_update("simple", [])
+
+
+def test_partial_update_rejects_a_running_rebuild(fake_adapter: FakeAdapter) -> None:
+    """A partial update cannot be mirrored to a target that may lack the document."""
+    cache = get_rebuild_cache()
+    target = RebuildTarget(index="simple_index", version=1, generation="gen1")
+    cache.set(_rebuild_key("simple"), target, timeout=300)
+
+    with pytest.raises(RebuildInProgress, match="partial updates"):
+        partial_update("simple", [{"id": "doc-1"}])
+
+    assert fake_adapter.calls == []
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_partial_update_unknown_use_case() -> None:
+    """The registration must exist."""
+    with pytest.raises(UseCaseNotRegistered):
+        partial_update("missing", [{"id": "doc-1"}])
 
 
 @pytest.mark.parametrize(

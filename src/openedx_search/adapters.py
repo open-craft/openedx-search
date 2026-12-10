@@ -443,6 +443,17 @@ class Adapter(ABC):
         """Submit one bounded batch of documents for upsert."""
 
     @abstractmethod
+    def partial_update(self, documents: DocumentBatch, *, require_existing: bool = True) -> WriteReceipt:
+        """
+        Update documents, replacing only the fields present.
+
+        With ``require_existing`` true (the default) every document must already
+        exist. With false, an engine may create a missing document from the
+        partial fields; Typesense can use its emplace action for that. An object
+        field replaces the stored object rather than deep-merging it.
+        """
+
+    @abstractmethod
     def delete(
         self,
         primary_keys: Sequence[PrimaryKey] | None = None,

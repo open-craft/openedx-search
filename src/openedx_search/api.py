@@ -37,7 +37,7 @@ from .adapters import (
     normalize_filter_expression,
 )
 from .config import REBUILD_LEASE_SECONDS, get_backend_config, get_rebuild_cache, get_rebuild_window
-from .documents import DocumentError, validate_documents
+from .documents import DocumentError, validate_documents, validate_partial_documents
 from .filters import validate_filter_fields
 from .registry import get_registration, iter_registrations
 from .schema import document_id_from_key, validate_document_id
@@ -61,6 +61,7 @@ __all__ = [
     "document_id_from_key",
     "indexes",
     "mint_credential",
+    "partial_update",
     "rebuild",
     "reconcile",
     "search",
@@ -269,6 +270,42 @@ def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     if target is not None:
         adapter.upsert(documents, target=target)
     return receipt
+
+
+def partial_update(
+    use_case: str,
+    documents: DocumentBatch,
+    *,
+    require_existing: bool = True,
+) -> WriteReceipt:
+    """
+    Submit a partial update: ``id`` plus only the fields to replace.
+
+    A top-level field present in the document replaces that field in the stored
+    document. An object replaces the stored object rather than deep-merging, so
+    its required children are still required. By default every document must
+    already exist.
+
+    ``require_existing=False`` lets an engine create a missing document from
+    the partial fields, and skips the Meilisearch existence check. Only skip it
+    when the caller knows every document exists, because a created document has
+    only the fields in the partial payload.
+
+    Partial updates are rejected while a rebuild is running: the rebuild target
+    may not contain the document yet, so a partial write cannot be mirrored
+    safely. Wait for the rebuild to finish or be abandoned.
+    """
+    registration = get_registration(use_case)
+    if isinstance(documents, (str, bytes)) or not isinstance(documents, Sequence):
+        raise TypeError("documents must be a sequence of mappings")
+    if not documents:
+        raise ValueError("documents must not be empty")
+    if not isinstance(require_existing, bool):
+        raise TypeError("require_existing must be a bool")
+    if _cached_target(use_case) is not None:
+        raise RebuildInProgress(f"a rebuild is running for {use_case!r}; partial updates are not allowed")
+    validate_partial_documents(registration.schema, documents)
+    return get_adapter(registration).partial_update(documents, require_existing=require_existing)
 
 
 def _normalize_primary_keys(

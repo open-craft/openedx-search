@@ -290,6 +290,99 @@ def test_upsert_can_target_a_rebuild():
     assert transport.requests[0][1] == "/indexes/studio_content_v1_gen1/documents"
 
 
+def test_partial_update_updates_existing_documents():
+    """The batch is checked first and then sent with the update endpoint."""
+    transport = FakeTransport([
+        {"results": [{"id": "doc-1"}, {"id": "doc-2"}]},
+        {"taskUid": 42},
+    ])
+
+    receipt = _adapter(transport=transport).partial_update([
+        {"id": "doc-1", "content": "new"},
+        {"id": "doc-2", "count": 3},
+    ])
+
+    assert receipt == WriteReceipt(task_id=42)
+    assert transport.requests == [
+        (
+            "POST",
+            "/indexes/studio_content/documents/fetch",
+            {
+                "filter": '(id IN ["doc-1", "doc-2"])',
+                "fields": ["id"],
+                "limit": 2,
+            },
+        ),
+        (
+            "PUT",
+            "/indexes/studio_content/documents",
+            [{"id": "doc-1", "content": "new"}, {"id": "doc-2", "count": 3}],
+        ),
+    ]
+
+
+def test_partial_update_can_skip_the_existence_check():
+    """With the check off, the update endpoint is called directly."""
+    transport = FakeTransport([{"taskUid": 7}])
+
+    receipt = _adapter(transport=transport).partial_update(
+        [{"id": "doc", "content": "new"}],
+        require_existing=False,
+    )
+
+    assert receipt == WriteReceipt(task_id=7)
+    assert transport.requests == [
+        (
+            "PUT",
+            "/indexes/studio_content/documents",
+            [{"id": "doc", "content": "new"}],
+        ),
+    ]
+
+
+def test_partial_update_rejects_a_missing_document():
+    """A missing id raises before Meilisearch can create a partial document."""
+    transport = FakeTransport([{"results": [{"id": "doc-1"}]}])
+
+    with pytest.raises(WriteFailed, match="missing document"):
+        _adapter(transport=transport).partial_update([
+            {"id": "doc-1", "content": "new"},
+            {"id": "doc-2", "content": "new"},
+        ])
+
+    assert transport.paths() == [("POST", "/indexes/studio_content/documents/fetch")]
+
+
+def test_partial_update_renders_datetimes_as_posix_seconds():
+    """The update payload uses the same datetime rendering as upsert."""
+    transport = FakeTransport([{"results": [{"id": "doc"}]}, {"taskUid": 1}])
+
+    _adapter(transport=transport).partial_update([{"id": "doc", "modified": MOMENT}])
+
+    assert transport.requests[-1][2] == [{"id": "doc", "modified": MOMENT_SECONDS}]
+
+
+def test_partial_update_rejects_an_invalid_document_list():
+    """The existence check needs a results list."""
+    transport = FakeTransport([{}])
+
+    with pytest.raises(AdapterError, match="invalid document list"):
+        _adapter(transport=transport).partial_update([{"id": "doc"}])
+
+
+def test_partial_update_ignores_invalid_entries_in_the_check_response():
+    """Only string ids from the check response count as present."""
+    transport = FakeTransport([
+        {"results": [{"id": "doc"}, {"id": 5}, "bad"]},
+        {"taskUid": 1},
+    ])
+
+    receipt = _adapter(transport=transport).partial_update([{"id": "doc"}])
+
+    assert receipt == WriteReceipt(task_id=1)
+    assert transport.paths()[-1] == ("PUT", "/indexes/studio_content/documents")
+
+
 def test_delete_by_primary_keys_uses_the_batch_endpoint():
     """A list of ids is one bounded delete request."""
     transport = FakeTransport([{"taskUid": 5}])

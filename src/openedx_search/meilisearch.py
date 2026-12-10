@@ -30,7 +30,9 @@ from .adapters import (
     CredentialScope,
     DocumentBatch,
     FilterExpression,
+    FilterGroup,
     FilterOperator,
+    FilterTerm,
     FilterValue,
     PrimaryKey,
     RebuildTarget,
@@ -63,6 +65,7 @@ TASK_TIMEOUT = 30.0
 TASK_POLL_INTERVAL = 0.1
 MAX_POLL_INTERVAL = 1.0
 PAGE_SIZE = 1000
+_PARTIAL_CHECK_CHUNK = 100
 
 
 class MeilisearchAdapter(Adapter):
@@ -156,6 +159,32 @@ class MeilisearchAdapter(Adapter):
         response = self._transport.request(
             "POST",
             f"/indexes/{_quote(uid)}/documents",
+            body=payload,
+        )
+        return _receipt(response)
+
+    def partial_update(
+        self,
+        documents: DocumentBatch,
+        *,
+        require_existing: bool = True,
+    ) -> WriteReceipt:
+        """
+        Replace the provided fields of documents.
+
+        Meilisearch's document endpoint creates a document when it is missing,
+        unlike Typesense's update action, so by default the batch is checked
+        first and a missing id raises before anything is written. Pass
+        ``require_existing=False`` to skip that check and allow Meilisearch to
+        create the missing documents. The check is not atomic either way: a
+        document deleted between the check and the write can still be recreated.
+        """
+        if require_existing:
+            self._require_existing_documents([document["id"] for document in documents])
+        payload = [_jsonable(document) for document in documents]
+        response = self._transport.request(
+            "PUT",
+            f"/indexes/{_quote(self.index)}/documents",
             body=payload,
         )
         return _receipt(response)
@@ -298,6 +327,32 @@ class MeilisearchAdapter(Adapter):
     def _uid(self, target: RebuildTarget | None) -> str:
         """Return the index a write goes to."""
         return target.name if target is not None else self.index
+
+    def _require_existing_documents(self, ids: Sequence[str]) -> None:
+        """Raise before a partial update would create a missing document."""
+        found = set()
+        for offset in range(0, len(ids), _PARTIAL_CHECK_CHUNK):
+            chunk = ids[offset : offset + _PARTIAL_CHECK_CHUNK]
+            expression = (FilterGroup((FilterTerm("id", tuple(chunk)),)),)
+            response = self._transport.request(
+                "POST",
+                f"/indexes/{_quote(self.index)}/documents/fetch",
+                body={
+                    "filter": render_filter(expression),
+                    "fields": ["id"],
+                    "limit": len(chunk),
+                },
+            )
+            results = response.get("results") if isinstance(response, Mapping) else None
+            if not isinstance(results, list):
+                raise AdapterError("Meilisearch returned an invalid document list")
+            for document in results:
+                if isinstance(document, Mapping) and isinstance(document.get("id"), str):
+                    found.add(document["id"])
+        missing = [doc_id for doc_id in ids if doc_id not in found]
+        if missing:
+            names = ", ".join(repr(doc_id) for doc_id in missing)
+            raise WriteFailed(f"partial update of missing document(s): {names}")
 
     def _index(self, uid: str) -> Mapping[str, Any] | None:
         """Return the index description, or ``None`` when it does not exist."""
