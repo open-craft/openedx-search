@@ -1,16 +1,17 @@
 """Tests for the consumer API contracts."""
 
 from collections.abc import Iterator
-from datetime import timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.test import override_settings
 
 from openedx_search.adapters import (
+    AdapterError,
     CredentialScope,
     FilterGroup,
     FilterTerm,
-    SearchCredential,
     SearchQuery,
     SearchResult,
     WriteReceipt,
@@ -34,6 +35,8 @@ FAKE_BACKENDS = {
     "default": {"engine": "fake", "url": "http://fake", "api_key": "secret"},
 }
 
+MOMENT = datetime(2026, 12, 31, 12, tzinfo=UTC)
+
 
 @pytest.fixture(name="fake_adapter")
 def _fake_adapter() -> Iterator[FakeAdapter]:
@@ -52,23 +55,61 @@ def _fake_adapter() -> Iterator[FakeAdapter]:
 
 
 def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
-    """The scope and lifetime reach the adapter and its credential is returned."""
+    """The absolute expiry reaches the adapter and its credential is returned."""
+    scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
+    before = datetime.now(UTC).replace(microsecond=0)
+
+    credential = mint_credential("simple", scope, timedelta(hours=1))
+
+    after = datetime.now(UTC)
+    assert credential.url == "http://fake"
+    assert credential.index_name == "simple_index"
+    assert credential.api_key == "key"
+    assert credential.engine == "fake"
+    assert fake_adapter.calls[-1] == ("mint_credential", scope, credential.expires_at)
+    assert before + timedelta(hours=1) <= credential.expires_at <= after + timedelta(hours=1)
+
+
+def test_mint_credential_rejects_a_mismatched_expiry(fake_adapter: FakeAdapter, monkeypatch) -> None:
+    """An adapter that returns a different expiry would mislead the browser."""
+    scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
+    original = fake_adapter.mint_credential
+
+    def mismatched(scope, expires_at):
+        credential = original(scope, expires_at)
+        return replace(credential, expires_at=expires_at + timedelta(seconds=1))
+
+    monkeypatch.setattr(fake_adapter, "mint_credential", mismatched)
+
+    with pytest.raises(AdapterError, match="different expiry"):
+        mint_credential("simple", scope, timedelta(hours=1))
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_mint_credential_truncates_the_expiry_to_whole_seconds(monkeypatch) -> None:
+    """The returned expiry is the whole-second value the engine embeds."""
+    monkeypatch.setattr("openedx_search.api._now", lambda: MOMENT.replace(microsecond=789000))
     scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
 
     credential = mint_credential("simple", scope, timedelta(hours=1))
 
-    assert credential == SearchCredential(url="http://fake", index_name="simple_index", api_key="key")
-    assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(hours=1))
+    assert credential.expires_at == MOMENT + timedelta(hours=1)
+    assert credential.expires_at.microsecond == 0
 
 
-def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
+def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter, monkeypatch) -> None:
     """The lifetime defaults to a 30 minute window."""
+    monkeypatch.setattr("openedx_search.api._now", lambda: MOMENT)
     scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
 
     mint_credential("simple", scope)
 
     assert DEFAULT_CREDENTIAL_LIFETIME == timedelta(minutes=30)
-    assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(minutes=30))
+    assert fake_adapter.calls[-1] == (
+        "mint_credential",
+        scope,
+        MOMENT + timedelta(minutes=30),
+    )
 
 
 @pytest.mark.parametrize(

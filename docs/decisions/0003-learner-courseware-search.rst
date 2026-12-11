@@ -217,8 +217,8 @@ index is published-only), and library fields (libraries are not courseware).
 
 The LMS mints the credential after it has checked that the user is enrolled and
 may access the course. The credential is an ordinary
-``SearchCredential``: public engine URL, ``learner_courseware`` as the index,
-and a tenant token that embeds this filter:
+``SearchCredential``: the engine, the public engine URL, ``learner_courseware``
+as the index, an absolute expiry and a tenant token that embeds this filter:
 
 .. code-block:: text
 

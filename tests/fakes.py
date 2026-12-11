@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime
 from typing import Any
 
 from openedx_search.adapters import (
@@ -73,10 +73,16 @@ class FakeAdapter(Adapter):
         self.calls.append(("search", query))
         return SearchResult(documents=(), total=0)
 
-    def mint_credential(self, scope: CredentialScope, expires_in: timedelta) -> SearchCredential:
+    def mint_credential(self, scope: CredentialScope, expires_at: datetime) -> SearchCredential:
         """Record the request and return a fixed credential."""
-        self.calls.append(("mint_credential", scope, expires_in))
-        return SearchCredential(url="http://fake", index_name=self.index, api_key="key")
+        self.calls.append(("mint_credential", scope, expires_at))
+        return SearchCredential(
+            url="http://fake",
+            index_name=self.index,
+            api_key="key",
+            engine=self.backend.engine,
+            expires_at=expires_at,
+        )
 
 
 SIMPLE_SCHEMA = IndexSchema(

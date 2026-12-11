@@ -158,7 +158,7 @@ Each adapter implements ``openedx_search.adapters.Adapter``:
     delete(primary_keys=None, *, filter=None, target=None) -> WriteReceipt
     check_write(receipt)                                   -> WriteReceipt
     search(query)                                          -> SearchResult
-    mint_credential(scope, expires_in)                     -> SearchCredential
+    mint_credential(scope, expires_at)                     -> SearchCredential
 
 A schema passes two checks, at different times. The first needs no engine and no
 settings: the neutral model rejects declarations that no supported engine can
@@ -326,7 +326,8 @@ that omits it still gets a short-lived key.
      - validate filter fields, text and paging
    * - ``mint_credential``
      - ``mint_credential``
-     - none
+     - compute ``expires_at`` once, at whole-second precision, from
+       ``expires_in``
    * - ``upsert``
      - ``upsert``
      - one bounded batch (a sequence); validate every document; dual-write
@@ -371,20 +372,29 @@ OR. Negation, ranges and field-to-field comparisons are out of scope until a
 consumer needs one; adding it extends ``FilterTerm`` rather than the expression
 shape.
 
-``mint_credential`` takes a ``CredentialScope`` of tenant filters and a
-positive ``expires_in`` lifetime as a ``timedelta``, defaulting to 30 minutes,
-and returns a ``SearchCredential``. It is derived locally (Meilisearch tenant
-tokens, Typesense scoped search keys), so Django is not in the search path. The
-adapter converts ``expires_in`` to the engine's absolute expiry (Typesense's
-Unix timestamp, Meilisearch's expiry date). For Typesense the key embeds
-``query_by`` and ``query_by_weights`` from the schema, and deliberately not
-``sort_by``: embedded parameters cannot be overridden, and the sort is a
+``mint_credential`` takes a ``CredentialScope`` of tenant filters and an
+absolute ``expires_at`` as a timezone-aware ``datetime``, and returns a
+``SearchCredential``. The consumer API accepts a positive ``expires_in``
+lifetime as a ``timedelta``, defaulting to 30 minutes, computes ``expires_at``
+once at whole-second precision and passes it to the adapter. Credential issuance
+is derived locally (Meilisearch tenant tokens, Typesense scoped search keys), so
+Django is not in the search path. The adapter embeds that instant in the key
+(Typesense's Unix timestamp, Meilisearch's expiry date) and returns it unchanged,
+so the credential and the engine agree on the expiry. For Typesense the key
+embeds ``query_by`` and ``query_by_weights`` from the schema, and deliberately
+not ``sort_by``: embedded parameters cannot be overridden, and the sort is a
 per-query choice.
 
-``SearchCredential`` carries ``url``, ``index_name`` and ``api_key``. A bare key
-is not enough for the browser: ``url`` is the backend's ``public_url``, a
-separate setting from the connection ``url``, and the physical index name
-belongs to the adapter, so a consumer cannot derive either.
+``SearchCredential`` carries ``url``, ``index_name``, ``api_key``, ``engine`` and
+``expires_at``. A bare key is not enough for the browser. ``engine`` tells the
+frontend which client to use, and the configured backend can differ per use
+case, so an MFE setting cannot cover it. ``url`` is the backend's ``public_url``,
+a separate setting from the connection ``url``, and the index name
+belongs to the adapter, so a consumer cannot derive either. ``expires_at`` is
+the timezone-aware expiry, normalized to UTC, that lets the frontend refresh
+before the engine rejects the key. The value is the same instant the adapter
+embeds, so consumers never decode the key to recover it. The consumer API
+rejects a credential whose ``expires_at`` differs from the value it passed.
 
 ``upsert`` and ``delete`` take one bounded batch. ``documents`` is a sequence
 because a reindex in progress submits the same batch twice. The API normalizes

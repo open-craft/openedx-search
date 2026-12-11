@@ -1,6 +1,6 @@
 """Tests for the adapter contract types."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -17,6 +17,8 @@ from openedx_search.adapters import (
 from openedx_search.config import BackendConfig
 from tests.fakes import FakeAdapter
 from tests.fixtures import STUDIO_COURSE
+
+EXPIRY = datetime(2026, 12, 31, 12, tzinfo=UTC)
 
 
 def test_adapter_exposes_its_registration() -> None:
@@ -141,31 +143,86 @@ def test_rebuild_target_rejects_invalid_parts(index, version, generation, error)
 
 
 def test_search_credential_carries_browser_fields() -> None:
-    """The browser needs the public URL, the physical index and the key."""
+    """The browser needs the engine, URL, index, key and expiry."""
     credential = SearchCredential(
         url="https://search.example.com",
         index_name="studio_content_v2",
         api_key="scoped-key",
+        engine="meilisearch",
+        expires_at=EXPIRY,
     )
 
     assert credential.url == "https://search.example.com"
     assert credential.index_name == "studio_content_v2"
     assert credential.api_key == "scoped-key"
+    assert credential.engine == "meilisearch"
+    assert credential.expires_at == EXPIRY
+
+
+def test_search_credential_normalizes_the_expiry_to_utc() -> None:
+    """An equivalent instant in another timezone is stored as UTC."""
+    offset = timezone(timedelta(hours=-3))
+    credential = SearchCredential(
+        url="https://search.example.com",
+        index_name="studio_content_v2",
+        api_key="scoped-key",
+        engine="meilisearch",
+        expires_at=datetime(2026, 12, 31, 9, tzinfo=offset),
+    )
+
+    assert credential.expires_at == EXPIRY
+    assert credential.expires_at.tzinfo == UTC
 
 
 def test_search_credential_requires_every_field() -> None:
     """A credential without an index name cannot be used by the browser."""
     with pytest.raises(ValueError, match="index_name"):
-        SearchCredential(url="https://search.example.com", index_name="", api_key="scoped-key")
+        SearchCredential(
+            url="https://search.example.com",
+            index_name="",
+            api_key="scoped-key",
+            engine="meilisearch",
+            expires_at=EXPIRY,
+        )
 
 
-@pytest.mark.parametrize("field", ["url", "index_name", "api_key"])
+@pytest.mark.parametrize("field", ["url", "index_name", "api_key", "engine"])
 def test_search_credential_requires_strings(field) -> None:
     """A non-string field is a type error."""
-    values = {"url": "https://search.example.com", "index_name": "index", "api_key": "key"}
+    values = {
+        "url": "https://search.example.com",
+        "index_name": "index",
+        "api_key": "key",
+        "engine": "meilisearch",
+        "expires_at": EXPIRY,
+    }
     values[field] = 1
     with pytest.raises(TypeError, match=field):
         SearchCredential(**values)
+
+
+def test_search_credential_requires_a_datetime_expiry() -> None:
+    """A non-datetime expiry is a type error."""
+    with pytest.raises(TypeError, match="expires_at"):
+        SearchCredential(
+            url="https://search.example.com",
+            index_name="index",
+            api_key="key",
+            engine="meilisearch",
+            expires_at=0,
+        )
+
+
+def test_search_credential_rejects_a_naive_expiry() -> None:
+    """A naive expiry has no unambiguous instant for the browser."""
+    with pytest.raises(ValueError, match="timezone-aware"):
+        SearchCredential(
+            url="https://search.example.com",
+            index_name="index",
+            api_key="key",
+            engine="meilisearch",
+            expires_at=datetime(2026, 12, 31, 12),
+        )
 
 
 def test_filter_term_rejects_a_bare_string() -> None:

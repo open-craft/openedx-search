@@ -13,7 +13,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -218,23 +218,34 @@ class SearchCredential:
     What the browser needs to query the engine directly.
 
     ``url`` is the public engine URL (``BackendConfig.public_url``), which can
-    differ from the backend's connection URL. ``index_name`` is the physical name
+    differ from the backend's connection URL. ``index_name`` is the index name
     the adapter created, not the logical index of the registration, so consumers
-    never derive it. ``api_key`` is the scoped key.
+    never derive it. ``api_key`` is the scoped key. ``engine`` is the configured
+    engine (``BackendConfig.engine``), so the browser picks the right client
+    without deriving it from the key. ``expires_at`` is the absolute expiry of
+    ``api_key``, normalized to UTC, so the browser can refresh before the engine
+    rejects it.
     """
 
     url: str
     index_name: str
     api_key: str
+    engine: str
+    expires_at: datetime
 
     def __post_init__(self) -> None:
-        """Require all three fields."""
-        for name in ("url", "index_name", "api_key"):
+        """Validate the browser fields and normalize the expiry to UTC."""
+        for name in ("url", "index_name", "api_key", "engine"):
             value = getattr(self, name)
             if not isinstance(value, str):
                 raise TypeError(f"{name} must be a string")
             if not value:
                 raise ValueError(f"{name} must be a non-empty string")
+        if not isinstance(self.expires_at, datetime):
+            raise TypeError("expires_at must be a datetime")
+        if self.expires_at.utcoffset() is None:
+            raise ValueError("expires_at must be timezone-aware")
+        object.__setattr__(self, "expires_at", self.expires_at.astimezone(UTC))
 
 
 @dataclass(frozen=True)
@@ -414,8 +425,8 @@ class Adapter(ABC):
         """Run one search with the typed query model."""
 
     @abstractmethod
-    def mint_credential(self, scope: CredentialScope, expires_in: timedelta) -> SearchCredential:
-        """Mint a scoped, expiring credential and the endpoint to use it against."""
+    def mint_credential(self, scope: CredentialScope, expires_at: datetime) -> SearchCredential:
+        """Mint a scoped credential expiring at ``expires_at`` and its endpoint."""
 
 
 type AdapterFactory = Callable[[UseCaseRegistration, BackendConfig], Adapter]
