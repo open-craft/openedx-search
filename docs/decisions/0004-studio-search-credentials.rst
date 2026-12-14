@@ -118,13 +118,12 @@ signs a single Meilisearch tenant token locally, without a call to the engine.
 4.3 Lifetime and size
 =====================
 
-Studio keeps its current seven-day lifetime by passing it to ``mint_credential``
-explicitly. The library default is unchanged at 30 minutes
+Studio shortens its current seven-day lifetime to two hours by passing it to
+``mint_credential`` explicitly. The library default is unchanged at 30 minutes
 (``DEFAULT_CREDENTIAL_LIFETIME`` in ADR 0002), so a consumer that omits
 ``expires_in`` still gets a short-lived key. The frontend refreshes about
-hourly while the user is active. Refreshing does not revoke the old
-credential, so it can still be used for up to seven days after access is
-reduced.
+hourly while the user is active. Refreshing does not revoke the old credential,
+so it can stay valid for up to two hours after access is reduced.
 
 The filter travels inside the token, so Studio includes up to 1000 org names and
 up to 1000 access ids per index (``MAX_ORGS_IN_FILTER`` and
