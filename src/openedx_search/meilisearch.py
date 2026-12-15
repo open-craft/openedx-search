@@ -20,7 +20,7 @@ import hmac
 import json
 import time
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -272,7 +272,7 @@ class MeilisearchAdapter(Adapter):
     def mint_credential(
         self,
         scope: CredentialScope,
-        expires_in: timedelta,
+        expires_at: datetime,
     ) -> SearchCredential:
         """
         Mint a tenant token for the live index.
@@ -280,19 +280,21 @@ class MeilisearchAdapter(Adapter):
         ADR 0002: the parent key is ``search_api_key`` when set, otherwise the
         write ``api_key``; either must be listed by the engine and allow
         ``search``. The master key is not listed and cannot sign a token. The
-        token embeds the scope's filters for the live index and expires after
-        ``expires_in``.
+        token embeds the scope's filters for the live index and expires at
+        ``expires_at``.
         """
         parent_key = self.backend.search_api_key or self.backend.api_key
         key_uid = self._tenant_key(parent_key)
         search_rules: dict[str, Any] = {self.index: {}}
         if scope.filters:
             search_rules[self.index]["filter"] = render_filter(scope.filters)
-        token = _tenant_token(key_uid, parent_key, search_rules, _now() + expires_in)
+        token = _tenant_token(key_uid, parent_key, search_rules, expires_at)
         return SearchCredential(
             url=self.backend.public_url or self.backend.url,
             index_name=self.index,
             api_key=token,
+            engine=self.backend.engine,
+            expires_at=expires_at,
         )
 
     def _uid(self, target: RebuildTarget | None) -> str:
@@ -533,11 +535,6 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_jsonable(item) for item in value]
     return value
-
-
-def _now() -> datetime:
-    """Return the current time in UTC."""
-    return datetime.now(UTC)
 
 
 def _tenant_token(
