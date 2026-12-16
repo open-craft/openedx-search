@@ -378,7 +378,8 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     the window is full, waits until at least one finishes, refreshes the lease
     between batches, drains the window, and only then swaps the target in.
     ``OPENEDX_SEARCH_REBUILD_WINDOW`` sets the window and defaults to 20, the
-    value measured for the Studio reindex in ADR 0003. The target name includes a
+    value measured for the Studio reindex in
+    `issue #16 <https://github.com/openedx/openedx-search/issues/16>`_. The target name includes a
     generation unique to this rebuild. ``begin_rebuild`` removes leftovers with
     the same index and version prefix, except the new target and the live index;
     on Typesense the live index is the collection the alias points at and shares

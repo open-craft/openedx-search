@@ -170,8 +170,9 @@ def get_rebuild_window() -> int:
     Return the number of unconfirmed rebuild tasks kept in flight.
 
     ``OPENEDX_SEARCH_REBUILD_WINDOW`` defaults to 20, the value measured for the
-    Studio reindex in ADR 0003. A value of 1 restores the wait-per-batch
-    behavior.
+    Studio reindex in
+    `issue #16 <https://github.com/openedx/openedx-search/issues/16>`_. A value
+    of 1 restores the wait-per-batch behavior.
     """
     window = getattr(settings, "OPENEDX_SEARCH_REBUILD_WINDOW", DEFAULT_REBUILD_WINDOW)
     if isinstance(window, bool) or not isinstance(window, int) or window < 1:
