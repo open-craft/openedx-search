@@ -1,137 +1,181 @@
-0004 Studio Search Credentials and Access Filters
-#################################################
+0004 Scoped Studio Search Credentials and Access IDs
+####################################################
 
 Status
 ******
 
-**Proposed** (draft; not final)
+**Proposed**
 
-This draft comes from work in progress on issues `#11`_ and `#12`_.
+Context
+*******
 
-1. The problem
-**************
+Studio uses compact access IDs to keep permission filters small enough to fit
+inside search credentials. Each course or content library a user can access is
+represented by a small integer, so a filter that names many grants stays much
+smaller than one carrying full context keys. Full context keys produce a filter
+of about 8.4KB for a user with 120 course grants and 120 library grants, against
+about 2KB for access IDs. The filter is embedded in the token, so its size
+matters (see Alternatives Considered).
 
-Studio issues Meilisearch tokens directly today. The goal is to have
-``openedx-search`` issue scoped credentials for different search engines, without
-changing who can see what.
+Studio content search (``content/search`` in ``edx-platform``) uses Meilisearch
+today. The browser queries the engine directly, so the CMS session does not
+limit those requests. The key must be read-only and limited to the content the
+user may see. An author who is staff on one course opens Studio search. They
+should find that course's content and not discover private content in courses
+and content libraries they have no access to.
 
-An author who staffs one course opens Studio search. They should find that
-course's content and not discover private content in courses and content
-libraries they have no access to. Because the browser queries the engine
-directly, the CMS session does not limit those requests, and a key that can
-write or search everything gives it more authority than needed.
-
-2. What the credential is
-*************************
-
-An access id
-    A small integer standing for one course or content library in the search
-    index.
-
-A scoped search credential
-    The public engine URL, one index name and a key that searches only that
-    index and returns only documents matching the filter it carries. It expires.
-
-3. Proposed fix
-***************
-
-ADR 0002 moves issuance into ``mint_credential(use_case, scope, expires_in)`` in
-``openedx-search``, so any engine adapter can serve it. Studio still decides
-visibility: those permissions belong to the platform, not to ``openedx-search``.
-
-Studio reuses the compact ``SearchAccess`` mapping, builds one scope per index,
-and ``openedx-search`` mints an expiring, read-only credential for each, which
-the engine applies.
+The mapping from a context key to a small integer lives with ``content/search``
+in ``edx-platform`` (``SearchAccess``): a numeric id and a context key, nothing
+else. The index stores that id next to each document's org short name as
+``access_id``, so the write path creates the row before indexing. Studio
+translates a user's permissions into a filter per index. For each index, Studio
+collects the ``SearchAccess`` ids for contexts the user can access (most
+recently created first, capped) and the orgs covered by the user's roles
+(capped); a document matches when either term matches:
 
 ::
 
-    CMS            decides who may see what -> scope per index
-    openedx-search mints per index          -> {public URL, index, scoped key}
-    browser        searches the engine with that key
-    engine         returns only matching documents
+    User permissions:
+      permitted org: edX
+      granted access ID: 42
 
-4. Specification
-****************
+    Filter for one index:
+      org IN ["edX"] OR access_id IN [42]
 
-4.1 Scope and indexing
+    Indexed documents                         Result
+    -----------------                         ------
+    org="edX", access_id=7   ------------>    visible (org matches)
+    org="MIT", access_id=42  ------------>    visible (access ID matches)
+    org="MIT", access_id=7   ------------>    hidden (neither)
+
+An org-wide role needs the org term; per-course grants need the ids. Org names
+come from the roles the platform computes: legacy course roles, content library
+roles and authz grants.
+
+Global staff can search all courses and libraries. A user with ``view_library``
+on ``lib:*`` can search every library, but this permission grants no access to
+courses.
+
+For courses, the effect of ``view_course`` on ``course-v1:*`` depends on the
+course-authoring flag (``AUTHZ_COURSE_AUTHORING_FLAG``). When the flag is on
+globally, the user can search every course. When it is off globally, this grant
+covers only courses where the flag is explicitly enabled for the course or its
+organization.
+
+Today, Studio generates a single Meilisearch tenant token containing two search
+rules: one for courses and one for content libraries. Studio signs the token
+locally, without contacting Meilisearch.
+
+Each rule reflects the user's permissions for that index. If the user can search
+the entire index, Studio omits the filter. If the user has no access to that
+index, Studio sets the filter to ``org IN [] OR access_id IN []``. Neither list
+contains any values, so the search returns no results.
+
+Decisions and Consequences
+**************************
+
+Studio will request a separate credential from ``openedx-search`` for each index
+the user can search, instead of generating a single Meilisearch token for both
+indexes. Studio keeps deciding who can see what; the library only issues the
+scoped credential. Issuance goes through ADR 0002's
+``mint_credential(use_case, scope, expires_in)``, so any engine adapter can
+serve the request without owning permission logic. Studio builds one
+``CredentialScope`` per index from the access IDs and org roles in Context.
+
+Scoped credentials per index
+============================
+
+``CredentialScope`` takes either a non-empty filter expression or
+``unrestricted=True``. It rejects a scope that carries both and rejects
+``CredentialScope()``, so a missing filter cannot grant whole-index access.
+Studio passes ``CredentialScope(unrestricted=True)`` only for the whole-index
+cases in Context; every other scope carries the org and access ID filters.
+
+Studio declares ``org`` and ``access_id`` filterable. The
+``mint_credential`` contract rejects any scope field that the registered schema
+does not declare filterable. Studio supplies the access filter when minting;
+the filter is bound into the credential, and the engine always applies it when
+the browser later submits its query. Mint-time validation covers this access
+filter, not query filters the browser sends.
+
+How credentials are issued
+==========================
+
+::
+
+    Studio
+      |
+      |  mint_credential(use_case, scope, expires_in)
+      v
+    openedx-search
+      |  expires_at = now + expires_in
+      |
+      |  mint_credential(scope, expires_at)
+      v
+    Engine adapter
+      |  signs scoped key with search-only parent key
+      v
+    SearchCredential
+
+``expires_at`` is an absolute UTC timestamp, and ``openedx-search`` verifies
+that the credential keeps the expiry it passed to the adapter. The search-only
+parent key stays in the backend and is not part of the credential. Lifetime
+defaults and timestamp precision are specified in ADR 0002.
+
+What the browser receives
+=========================
+
+::
+
+    One CMS response
+    |
+    +-- Course credential
+    |     url         public engine URL
+    |     index_name  index the key may search
+    |     api_key     read-only scoped key with the filter bound in
+    |     engine      backend engine name, for choosing a client
+    |     expires_at  absolute UTC expiry, for refreshing the key
+    |
+    +-- Library credential
+          url         public engine URL
+          index_name  index the key may search
+          api_key     read-only scoped key with the filter bound in
+          engine      backend engine name, for choosing a client
+          expires_at  absolute UTC expiry, for refreshing the key
+
+``mint_credential`` returns the shared ``SearchCredential`` from
+``openedx-search``, not a Studio-specific type. One CMS response carries a
+credential for each accessible index; an index with no grants is omitted. The
+browser picks its client from ``engine`` and refreshes the key with
+``expires_at``. Credentials allow read-only direct engine queries only: the
+browser cannot write or mint another credential, per ADR 0001 Decision 7.
+
+Indexes with no grants
 ======================
 
-The mapping from a context key to a small integer stays in ``edx-platform`` with
-``content/search`` (``SearchAccess``): a numeric id and a context key, nothing
-else. The index stores that id next to each document's org short name as
-``access_id``, so the write path creates the row before indexing, as it does
-today.
+This differs from deployed behaviour. This ADR omits the credential for an index
+with no grants, including when the caps leave no grants, instead of the
+match-nothing token described above. The browser then has no way to query that
+index, and a user with access to no index receives no credential for it.
 
-::
+Credential lifetime and size
+============================
 
-    per index:
-      ids   = SearchAccess ids for contexts the user can access  (most recently created first, capped)
-      orgs  = orgs covered by the user's roles                    (capped)
-      scope = org IN [orgs] OR access_id IN [ids]
+Studio shortens its current seven-day lifetime to two hours by passing that
+``expires_in`` to ``mint_credential`` explicitly. The library default remains
+30 minutes (ADR 0002), so a consumer that omits ``expires_in`` still gets a
+short-lived key. The frontend refreshes about hourly using the returned
+``expires_at``. Refreshing does not revoke the old credential, so it can stay
+valid for up to two hours after access is reduced.
 
-      may search the whole index -> mint with CredentialScope(unrestricted=True)
-      has grants                 -> mint with the scope above
-      neither                    -> no credential; CMS omits it
-
-The two terms are alternatives: an org-wide role needs the org term, per-course
-grants need the ids. Org names come from the roles the platform computes, both
-legacy course and content library roles and authz grants.
-
-Studio uses ``CredentialScope(unrestricted=True)`` only after checking
-whole-index permission: global staff access, an all-libraries ``lib:*`` grant, or
-a platform-wide ``course-v1:*`` grant while the global course-authoring authz
-flag is on. With the flag off, that grant is not unrestricted: it expands to the
-override scopes instead, so it does not get an unrestricted scope.
-
-Under the proposed change to ADR 0002, ``CredentialScope`` takes either a
-non-empty filter expression or ``unrestricted=True``. It rejects both together
-and rejects ``CredentialScope()`` so a missing filter cannot grant whole-index
-access.
-
-Deployed behaviour differs from what this ADR proposes. Today, when an index
-has no grants, ``content/search`` still mints one Meilisearch token, with a
-filter for that index that matches nothing (confirmed live). This ADR instead
-omits that index's credential, including when the caps leave no grants, so the
-browser has no way to query that index.
-
-Studio declares ``org`` and ``access_id`` filterable. This ADR adds a
-requirement to ADR 0002's ``mint_credential`` contract: reject any scope field
-that the registered schema does not declare filterable. Studio supplies the
-access filter when minting; the filter is bound into the credential and the
-engine always applies it when the browser later submits its query. The
-mint-time validation covers this access filter, not query filters the browser
-sends.
-
-4.2 Credential and boundaries
-=============================
-
-``mint_credential`` returns a ``SearchCredential``: public engine URL, physical
-index name and scoped search key. The key is derived from the backend's
-search-only parent key (``search_api_key``), which is not returned.
-
-Studio asks for two credentials, one per index, and one CMS response carries
-both. The browser can search the index it was given, cannot write or mint
-another credential, and queries the engine directly rather than through the
-CMS, per ADR 0001 Decision 7. Today, ``content/search`` builds both filters and
-signs a single Meilisearch tenant token locally, without a call to the engine.
-
-4.3 Lifetime and size
-=====================
-
-Studio shortens its current seven-day lifetime to two hours by passing it to
-``mint_credential`` explicitly. The library default is unchanged at 30 minutes
-(``DEFAULT_CREDENTIAL_LIFETIME`` in ADR 0002), so a consumer that omits
-``expires_in`` still gets a short-lived key. The frontend refreshes about
-hourly while the user is active. Refreshing does not revoke the old credential,
-so it can stay valid for up to two hours after access is reduced.
-
-The filter travels inside the token, so Studio includes up to 1000 org names and
-up to 1000 access ids per index (``MAX_ORGS_IN_FILTER`` and
-``MAX_ACCESS_IDS_IN_FILTER``). When a user has more ids than that, Studio keeps
-the ids of the most recently created ``SearchAccess`` rows. Descending id only
+Studio includes up to 1000 org names and up to 1000 access ids per index
+(``MAX_ORGS_IN_FILTER`` and ``MAX_ACCESS_IDS_IN_FILTER``). When a user has more
+ids than that, Studio keeps the ids of the most recently created
+``SearchAccess`` rows. Descending id only
 proxies row creation order: it says nothing about when a grant was made or
 revoked, and nothing about recently accessed courses or recently created
-content.
+content. The caps bound credential size; the row-order rule makes truncation
+deterministic but does not track grant activity.
 
 Open Questions
 **************
@@ -157,16 +201,16 @@ Alternatives Considered
    * - Full context keys as filter values
      - ~8.4KB
      - Least code, largest filter, leaving little room under a token limit.
-   * - ``SearchAccess`` ids (proposed)
+   * - ``SearchAccess`` ids
      - ~2KB
      - One more table to maintain, and its row has to exist before a document is indexed.
    * - Catalog ``CourseRun`` ids for courses
      - ~2KB
      - Content libraries still need ``SearchAccess``: the catalog has no library model or permissions. A course with no catalog row disappears from search, and the prototype dropped one. The ids are a new namespace, so the index is reindexed and minting switches in the same migration, never mixed.
 
-The filter bytes come from a synthetic run with 120 course grants and 120
-library grants. They are not a token or header limit, and only show that full
-keys leave little room for a user with many grants.
+These figures come from a synthetic run with 120 course grants and 120 library
+grants. They are not a token or header limit; they only show that full keys
+leave little room for a user with many grants.
 
 References
 **********
