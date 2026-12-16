@@ -200,13 +200,15 @@ Alternatives Considered
      - Problem
    * - Full context keys as filter values
      - ~8.4KB
-     - Least code, largest filter, leaving little room under a token limit.
+     - Using full keys takes the least code, but the filter alone can use up most of the space available in the token.
    * - ``SearchAccess`` ids
      - ~2KB
-     - One more table to maintain, and its row has to exist before a document is indexed.
+     - Studio has to maintain an extra table and create a row for each course or library before indexing its content.
    * - Catalog ``CourseRun`` ids for courses
      - ~2KB
-     - Content libraries still need ``SearchAccess``: the catalog has no library model or permissions. A course with no catalog row disappears from search, and the prototype dropped one. The ids are a new namespace, so the index is reindexed and minting switches in the same migration, never mixed.
+     - - The catalog has no model for content libraries and doesn't track library permissions, so Studio still needs ``SearchAccess`` for libraries.
+       - Courses missing from the catalog won't appear in search results. This happened to one course in the prototype.
+       - A ``CourseRun`` ID and a ``SearchAccess`` ID can refer to different courses even if the numbers match. Studio would have to reindex the content and switch to the new IDs in search credentials in the same migration.
 
 These figures come from a synthetic run with 120 course grants and 120 library
 grants. They are not a token or header limit; they only show that full keys
