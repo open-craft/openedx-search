@@ -466,8 +466,9 @@ checkpoint: a crashed rebuild is still discarded. The rebuild keeps up to
 window is full it checks the pending batches with ``check_writes`` and waits for
 the oldest to finish, and it drains the window before the swap; the next batch
 does not wait for the previous one. This is the bounded window measured in
-openedx-platform's ADR 0003. While a same-version target is recorded, ``upsert``
-and ``delete`` submit to both the live index and the target.
+`#16 <https://github.com/openedx/openedx-search/issues/16>`_. While a same-version
+target is recorded, ``upsert`` and ``delete`` submit to both the live index and
+the target.
 ``commit_rebuild`` swaps the target in and deletes the old target; any failure
 aborts it.
 
@@ -478,8 +479,12 @@ wins in the target. A delete followed by the source yielding the deleted
 document has the same effect. A writer can also read the lease just before an
 abort and then attempt the target write after the target is deleted: the live
 write succeeds and the target write raises, and the retry sees no lease and
-succeeds, so it is a spurious error rather than data loss. The window is bounded
-by the time between the source's read and its write to the target. This matches the current
+succeeds, so it is a spurious error rather than data loss. The lease is
+recorded before ``begin_rebuild`` creates the target, so a writer can also
+read the lease in that short window and attempt a target write before the
+target exists; that write raises, and the caller's retry succeeds. The window
+is bounded by the time between the source's read and its write to the target.
+This matches the current
 ``content/search`` rebuild and the dual-write recipe Typesense documents for
 zero-downtime reindexing. A migration has no such window because its writers are
 stopped.

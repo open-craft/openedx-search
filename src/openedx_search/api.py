@@ -370,10 +370,13 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
 
     It mints a fresh target, acquires the rebuild lease with one atomic
     ``cache.add``, and only then calls ``begin_rebuild(target)``, so a second
-    rebuild fails with ``RebuildInProgress`` before it can clean anything. It
-    keeps a bounded window of unconfirmed batches, checks them with the
-    adapter's ``check_writes`` when the window is full, refreshes the lease
-    between batches, drains the window, and only then swaps the target in.
+    rebuild fails with ``RebuildInProgress`` before it can clean anything. The
+    lease is visible before ``begin_rebuild`` creates the target, so a writer
+    can briefly attempt a target write before the target exists; that write
+    raises, and the caller's retry succeeds. It keeps a bounded window of
+    unconfirmed batches, checks them with the adapter's ``check_writes`` when
+    the window is full, refreshes the lease between batches, drains the window,
+    and only then swaps the target in.
     ``OPENEDX_SEARCH_REBUILD_WINDOW`` sets the window and defaults to 20, the
     value measured for the Studio reindex in ADR 0003. The target name includes a
     generation unique to this rebuild. ``begin_rebuild`` removes leftovers with
