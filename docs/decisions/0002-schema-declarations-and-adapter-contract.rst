@@ -463,9 +463,10 @@ onto each queued ``WriteReceipt`` and into a ``WriteFailed``, so a failure names
 the unit even when the window holds several. The unit is a label, not a
 checkpoint: a crashed rebuild is still discarded. The rebuild keeps up to
 ``OPENEDX_SEARCH_REBUILD_WINDOW`` unconfirmed batches, defaulting to 20. When the
-window is full it checks the pending batches with ``check_writes`` and waits for
-the oldest to finish, and it drains the window before the swap; the next batch
-does not wait for the previous one. This is the bounded window measured in
+window is full it checks all pending batches with ``check_writes`` and waits
+until at least one finishes, freeing a slot for the next batch, and it drains
+the window before the swap; the next batch does not wait for the previous one.
+This is the bounded window measured in
 `#16 <https://github.com/openedx/openedx-search/issues/16>`_. While a same-version
 target is recorded, ``upsert`` and ``delete`` submit to both the live index and
 the target.

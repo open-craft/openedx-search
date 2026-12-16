@@ -375,8 +375,8 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     can briefly attempt a target write before the target exists; that write
     raises, and the caller's retry succeeds. It keeps a bounded window of
     unconfirmed batches, checks them with the adapter's ``check_writes`` when
-    the window is full, refreshes the lease between batches, drains the window,
-    and only then swaps the target in.
+    the window is full, waits until at least one finishes, refreshes the lease
+    between batches, drains the window, and only then swaps the target in.
     ``OPENEDX_SEARCH_REBUILD_WINDOW`` sets the window and defaults to 20, the
     value measured for the Studio reindex in ADR 0003. The target name includes a
     generation unique to this rebuild. ``begin_rebuild`` removes leftovers with
