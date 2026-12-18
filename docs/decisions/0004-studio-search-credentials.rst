@@ -12,10 +12,11 @@ Context
 Studio uses compact access IDs to keep permission filters small enough to fit
 inside search credentials. Each course or content library a user can access is
 represented by a small integer, so a filter that names many grants stays much
-smaller than one carrying full context keys. Full context keys produce a filter
-of about 8.4KB for a user with 120 course grants and 120 library grants, against
-about 2KB for access IDs. The filter is embedded in the token, so its size
-matters (see Alternatives Considered).
+smaller than one carrying full context keys (which are strings like
+"course-v1:org+course+run"). Full context keys produce a filter of about 8.4KB
+for a user with 120 course grants and 120 library grants, against about 2KB for
+access IDs. The filter is embedded in the auth token, so its size matters (see
+Alternatives Considered).
 
 Studio content search (``content/search`` in ``edx-platform``) uses Meilisearch
 today. The browser queries the engine directly, so the CMS session does not
