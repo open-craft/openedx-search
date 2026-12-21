@@ -436,8 +436,11 @@ class Adapter(ABC):
         """
         Wait for the target's writes, swap it in and delete the old target.
 
-        A failure after the swap leaves the target live; ``abort_rebuild`` must
-        not delete it.
+        The waits and swap must finish within the rebuild lease TTL, because
+        the library does not refresh the lease while ``commit_rebuild`` runs. A
+        longer wait lets writers stop dual-writing or a second rebuild take
+        over. A failure after the swap leaves the target live;
+        ``abort_rebuild`` must not delete it.
         """
 
     @abstractmethod

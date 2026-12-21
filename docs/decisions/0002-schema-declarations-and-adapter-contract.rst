@@ -297,7 +297,9 @@ with the same index and version prefix, except ``target`` and the live index. On
 Typesense the live index is the collection the alias points at, and after a swap
 it carries the same prefix, so a plain prefix delete would remove it.
 ``commit_rebuild(target)`` waits for the target's writes, swaps it into place
-and deletes the old target. A failure after the swap leaves the target live.
+and deletes the old target. Its waits and swap must finish within the rebuild
+lease TTL, because the library does not refresh the lease while it runs. A
+failure after the swap leaves the target live.
 ``abort_rebuild(target)`` discards it and never touches the lease; it is a no-op
 when the target is already live, which can happen when a commit swapped it and
 then failed to delete the old index. The library orchestrates these primitives in section 4.
@@ -444,7 +446,9 @@ gone the worker stops writing to the target, because a newer rebuild may have
 cleaned it up. Before ``commit_rebuild`` it reads the key and compares the stored
 generation with its own target; a missing or different generation means another
 rebuild took over, so it aborts instead of swapping a target that may have missed
-concurrent writes. The library releases the lease after ``commit_rebuild`` or
+concurrent writes. The library does not refresh the lease while
+``commit_rebuild`` runs, so that call is part of the adapter contract's
+lease-TTL bound. The library releases the lease after ``commit_rebuild`` or
 ``abort_rebuild``, and only when the stored value is still its own target;
 ``abort_rebuild`` discards the target and never touches the cache. A writer
 reads the key on every write; no key means no active rebuild. It dual-writes
