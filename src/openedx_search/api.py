@@ -34,6 +34,7 @@ from .adapters import (
     SearchResult,
     WriteFailed,
     WriteReceipt,
+    _reraise_with_unit,
     get_adapter,
     normalize_filter_expression,
 )
@@ -349,10 +350,7 @@ def check_write(use_case: str, receipt: WriteReceipt) -> WriteReceipt:
     try:
         updated = get_adapter(registration).check_write(receipt)
     except WriteFailed as exc:
-        wrapped = exc.with_unit(receipt.unit)
-        if wrapped is exc:
-            raise
-        raise wrapped from exc
+        _reraise_with_unit(exc, receipt.unit)
     if updated.unit is None:
         updated = replace(updated, unit=receipt.unit)
     return updated
@@ -443,10 +441,7 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
             try:
                 receipt = adapter.upsert(batch.documents, target=target)
             except WriteFailed as exc:
-                wrapped = exc.with_unit(batch.unit)
-                if wrapped is exc:
-                    raise
-                raise wrapped from exc
+                _reraise_with_unit(exc, batch.unit)
             receipt = replace(receipt, unit=batch.unit)
             if not receipt.complete:
                 pending.append(receipt)

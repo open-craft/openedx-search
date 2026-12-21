@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, NoReturn
 
 from .config import BackendConfig, get_backend_config
 from .registry import UseCaseRegistration
@@ -87,6 +87,11 @@ class WriteFailed(AdapterError):
         wrapped = type(self)(str(self), unit=unit)
         wrapped.__cause__ = self
         return wrapped
+
+
+def _reraise_with_unit(error: WriteFailed, unit: str | None) -> NoReturn:
+    """Re-raise ``error`` with ``unit``, preserving the cause ``with_unit`` set."""
+    raise error.with_unit(unit)
 
 
 class FilterOperator(StrEnum):
@@ -483,10 +488,7 @@ class Adapter(ABC):
             try:
                 checked = self.check_write(receipt)
             except WriteFailed as exc:
-                wrapped = exc.with_unit(receipt.unit)
-                if wrapped is exc:
-                    raise
-                raise wrapped from exc
+                _reraise_with_unit(exc, receipt.unit)
             if checked.unit is None:
                 checked = dataclass_replace(checked, unit=receipt.unit)
             updated.append(checked)
