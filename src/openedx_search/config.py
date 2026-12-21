@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from django.conf import settings
 from django.core.cache import InvalidCacheBackendError, caches
 from django.core.cache.backends.base import BaseCache
+from django.core.cache.backends.dummy import DummyCache
+from django.core.cache.backends.locmem import LocMemCache
 from django.core.exceptions import ImproperlyConfigured
 
 __all__ = [
@@ -153,16 +155,25 @@ def get_rebuild_cache() -> BaseCache:
 
     ``OPENEDX_SEARCH_CACHE_ALIAS`` selects it and defaults to ``default``. ADR
     0002 requires a cache shared by every writer process, so a process-local
-    alias aborts a rebuild instead of corrupting it. Use a dedicated Redis
-    cache; the platform default is memcached, where an eviction loses the lease.
+    backend such as ``LocMemCache`` is rejected. Use a dedicated Redis cache;
+    the platform default is memcached, where an eviction loses the lease.
     """
     alias = getattr(settings, "OPENEDX_SEARCH_CACHE_ALIAS", "default")
     if not isinstance(alias, str) or not alias:
         raise ImproperlyConfigured("OPENEDX_SEARCH_CACHE_ALIAS must be a cache alias")
     try:
-        return caches[alias]
+        cache = caches[alias]
     except InvalidCacheBackendError as exc:
         raise ImproperlyConfigured(f"OPENEDX_SEARCH_CACHE_ALIAS {alias!r} is not a configured cache") from exc
+    if isinstance(cache, LocMemCache):
+        raise ImproperlyConfigured(
+            f"OPENEDX_SEARCH_CACHE_ALIAS {alias!r} uses a process-local cache; use a shared cache such as Redis"
+        )
+    if isinstance(cache, DummyCache):
+        raise ImproperlyConfigured(
+            f"OPENEDX_SEARCH_CACHE_ALIAS {alias!r} uses a dummy cache; use a shared cache such as Redis"
+        )
+    return cache
 
 
 def get_rebuild_window() -> int:

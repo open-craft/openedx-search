@@ -252,6 +252,20 @@ def test_rebuild_cache_rejects_an_unknown_alias() -> None:
             get_rebuild_cache()
 
 
+@pytest.mark.parametrize(
+    ("backend", "message"),
+    [
+        ("django.core.cache.backends.locmem.LocMemCache", "process-local"),
+        ("django.core.cache.backends.dummy.DummyCache", "dummy"),
+    ],
+)
+def test_rebuild_cache_rejects_a_process_local_cache(backend: str, message: str) -> None:
+    """A cache that is not shared across writer processes cannot hold the lease."""
+    with override_settings(CACHES={"default": {"BACKEND": backend}}):
+        with pytest.raises(ImproperlyConfigured, match=message):
+            get_rebuild_cache()
+
+
 def test_rebuild_window_defaults_to_twenty() -> None:
     """The measured Studio window is the default."""
     assert get_rebuild_window() == 20

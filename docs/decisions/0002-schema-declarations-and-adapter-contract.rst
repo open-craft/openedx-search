@@ -451,9 +451,10 @@ reads the key on every write; no key means no active rebuild. It dual-writes
 only when the target's version equals its registration's version; a mismatch
 raises ``SchemaVersionMismatch`` (see below). The cache is selected by
 ``OPENEDX_SEARCH_CACHE_ALIAS``, which defaults to ``default``, and must be shared
-across writer processes, so the process-local cache is not sufficient. Use a
-dedicated Redis cache for this alias: the platform default is memcached, and an
-eviction there aborts the rebuild instead of corrupting it. Redis persistence
+across writer processes, so a process-local cache such as Django's
+``LocMemCache`` is rejected. Use a dedicated Redis cache for this alias: the
+platform default is memcached, and an eviction there aborts the rebuild instead
+of corrupting it. Redis persistence
 keeps the lease across a cache restart, but it is not a checkpoint: a crashed
 rebuild is discarded and restarts from the beginning, and the lease TTL bounds
 how long it blocks the next rebuild.

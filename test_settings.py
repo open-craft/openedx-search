@@ -27,6 +27,13 @@ INSTALLED_APPS = [
 
 ROOT_URLCONF = "tests.urls"
 
+CACHES = {
+    "default": {
+        "BACKEND": "test_utils.cache.TestSharedCache",
+        "LOCATION": "test-shared",
+    }
+}
+
 SECRET_KEY = "insecure-secret-key"
 
 USE_TZ = True
