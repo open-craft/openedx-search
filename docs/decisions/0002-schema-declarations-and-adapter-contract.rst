@@ -483,9 +483,13 @@ consumer's database while writes continue. If a write reaches the target before
 the source writes the same document from an older read, the source's version
 wins in the target. A delete followed by the source yielding the deleted
 document has the same effect. A writer can also read the lease just before an
-abort and then attempt the target write after the target is deleted: the live
-write succeeds and the target write raises, and the retry sees no lease and
-succeeds, so it is a spurious error rather than data loss. The window is
+abort or a commit and then attempt a target write after the target is deleted.
+The live write succeeds. On Typesense the target write raises. On Meilisearch a
+target upsert recreates the deleted target as an orphan index with default
+settings that holds the document until a later rebuild at the same version
+removes it, and a target delete fails asynchronously with ``index_not_found``;
+``api.delete`` returns the live receipt and does not observe the target receipt.
+The retry sees no lease and succeeds, so no data is lost. The window is
 bounded by the time between the source's read and its write to the target.
 This matches the current
 ``content/search`` rebuild and the dual-write recipe Typesense documents for
