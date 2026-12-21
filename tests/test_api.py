@@ -409,6 +409,48 @@ def test_rebuild_streams_batches_into_the_target(fake_adapter: FakeAdapter) -> N
     assert get_rebuild_cache().get(_rebuild_key("simple")) is None
 
 
+def test_rebuild_hides_the_target_until_begin_rebuild_returns(fake_adapter: FakeAdapter) -> None:
+    """Writers see no target while begin_rebuild creates it."""
+    cache = get_rebuild_cache()
+    seen: dict[str, Any] = {}
+
+    def begin_rebuild(target: RebuildTarget) -> None:
+        fake_adapter.calls.append(("begin_rebuild", target))
+        seen["lease"] = cache.get(_rebuild_key("simple"))
+        with pytest.raises(RebuildInProgress, match="already running"):
+            rebuild("simple", lambda: [])
+        seen["write"] = upsert("simple", [{"id": "doc-1", "title": "A"}])
+
+    def source() -> list[SourceBatch]:
+        seen["after_begin"] = cache.get(_rebuild_key("simple"))
+        return [SourceBatch("simple", [{"id": "doc-1", "title": "A"}])]
+
+    fake_adapter.begin_rebuild = begin_rebuild
+    result = rebuild("simple", source)
+
+    assert seen["lease"] is not None
+    assert seen["lease"] != result.target
+    assert seen["after_begin"] == result.target
+    assert seen["write"].complete
+    assert ("upsert", ({"id": "doc-1", "title": "A"},), None) in fake_adapter.calls
+
+
+def test_rebuild_releases_the_lease_when_begin_rebuild_fails(fake_adapter: FakeAdapter) -> None:
+    """A failed setup releases the pending lease and aborts the target."""
+
+    def fail_begin(target: RebuildTarget) -> NoReturn:
+        fake_adapter.calls.append(("begin_rebuild", target))
+        raise RuntimeError("engine down")
+
+    fake_adapter.begin_rebuild = fail_begin
+
+    with pytest.raises(RuntimeError, match="engine down"):
+        rebuild("simple", lambda: [])
+
+    assert get_rebuild_cache().get(_rebuild_key("simple")) is None
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+
+
 def test_rebuild_names_the_unit_of_a_failed_upsert(fake_adapter: FakeAdapter) -> None:
     """A synchronous rejection names the batch's unit."""
 
@@ -637,6 +679,24 @@ def test_rebuild_stops_when_the_lease_changes_before_commit(fake_adapter: FakeAd
 
     with pytest.raises(RebuildInProgress, match="taken over"):
         rebuild("simple", batch_source([{"id": "doc-1", "title": "A"}]))
+
+    assert fake_adapter.calls[-1][0] == "abort_rebuild"
+    assert cache.get(_rebuild_key("simple")) == other
+
+
+def test_rebuild_aborts_when_the_lease_changes_during_begin_rebuild(fake_adapter: FakeAdapter) -> None:
+    """A stale setup worker does not expose a target after losing its lease."""
+    cache = get_rebuild_cache()
+    other = RebuildTarget(index="simple_index", version=1, generation="other")
+
+    def begin_rebuild(target: RebuildTarget) -> None:
+        fake_adapter.calls.append(("begin_rebuild", target))
+        cache.set(_rebuild_key("simple"), other, timeout=300)
+
+    fake_adapter.begin_rebuild = begin_rebuild
+
+    with pytest.raises(RebuildInProgress, match="taken over"):
+        rebuild("simple", lambda: [])
 
     assert fake_adapter.calls[-1][0] == "abort_rebuild"
     assert cache.get(_rebuild_key("simple")) == other

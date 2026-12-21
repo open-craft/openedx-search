@@ -143,6 +143,13 @@ class IndexStatus:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class _PendingRebuild:
+    """Lease marker held while ``begin_rebuild`` creates the target."""
+
+    target: RebuildTarget
+
+
 def _rebuild_key(use_case: str) -> str:
     """Return the cache key of the use case's rebuild lease."""
     return f"{_REBUILD_KEY_PREFIX}{use_case}"
@@ -151,7 +158,9 @@ def _rebuild_key(use_case: str) -> str:
 def _cached_target(use_case: str) -> RebuildTarget | None:
     """Return the cached target, rejecting a corrupt cache value."""
     target = get_rebuild_cache().get(_rebuild_key(use_case))
-    if target is not None and not isinstance(target, RebuildTarget):
+    if target is None or isinstance(target, _PendingRebuild):
+        return None
+    if not isinstance(target, RebuildTarget):
         raise RuntimeError("the rebuild cache holds an invalid target")
     return target
 
@@ -240,7 +249,8 @@ def _finish_rebuild(
             except Exception:  # pylint: disable=broad-exception-caught
                 log.exception("abort_rebuild failed for %s", target.name)
     finally:
-        if cache.get(key) == target:
+        stored = cache.get(key)
+        if stored == target or stored == _PendingRebuild(target):
             cache.delete(key)
 
 
@@ -369,14 +379,16 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     cannot accept the new ones.
 
     It mints a fresh target, acquires the rebuild lease with one atomic
-    ``cache.add``, and only then calls ``begin_rebuild(target)``, so a second
-    rebuild fails with ``RebuildInProgress`` before it can clean anything. The
-    lease is visible before ``begin_rebuild`` creates the target, so a writer
-    can briefly attempt a target write before the target exists; that write
-    raises, and the caller's retry succeeds. It keeps a bounded window of
-    unconfirmed batches, checks them with the adapter's ``check_writes`` when
-    the window is full, waits until at least one finishes, refreshes the lease
-    between batches, drains the window, and only then swaps the target in.
+    ``cache.add`` holding a pending marker, and only then calls
+    ``begin_rebuild(target)``, so a second rebuild fails with
+    ``RebuildInProgress`` before it can clean anything. Writers treat the
+    pending marker as no active rebuild, so they write only to the live index
+    while ``begin_rebuild`` creates the target; the source reads those writes.
+    Once ``begin_rebuild`` returns, the lease holds the target and writers
+    dual-write. It keeps a bounded window of unconfirmed batches, checks them
+    with the adapter's ``check_writes`` when the window is full, waits until at
+    least one finishes, refreshes the lease between batches, drains the window,
+    and only then swaps the target in.
     ``OPENEDX_SEARCH_REBUILD_WINDOW`` sets the window and defaults to 20, the
     value measured for the Studio reindex in
     `issue #16 <https://github.com/openedx/openedx-search/issues/16>`_. The target name includes a
@@ -409,7 +421,8 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
         generation=uuid4().hex,
     )
     window = get_rebuild_window()
-    if not cache.add(key, target, timeout=REBUILD_LEASE_SECONDS):
+    lease = _PendingRebuild(target)
+    if not cache.add(key, lease, timeout=REBUILD_LEASE_SECONDS):
         raise RebuildInProgress(f"a rebuild is already running for {use_case!r}")
 
     pending: deque[WriteReceipt] = deque()
@@ -417,6 +430,9 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     committed = False
     try:
         adapter.begin_rebuild(target)
+        if cache.get(key) != lease:
+            raise RebuildInProgress(f"the rebuild lease for {use_case!r} was taken over")
+        cache.set(key, target, timeout=REBUILD_LEASE_SECONDS)
         for batch in document_source():
             _refresh_lease(cache, key, target)
             if not isinstance(batch, SourceBatch):

@@ -429,11 +429,16 @@ backoff (section 3).
 
 ``rebuild`` resolves the registration, mints a ``RebuildTarget`` from the
 logical index, the schema version and a unique generation, and acquires the
-lease with one atomic ``cache.add`` before creating anything. A second rebuild
-fails with ``RebuildInProgress`` and touches no index. Only after the lease is
-held does the library call ``begin_rebuild(target)``, so the cleanup it performs
-cannot race another rebuild. The cache key is per use case and holds the
-``RebuildTarget``, whose generation is the lease owner. The lease TTL is five
+lease with one atomic ``cache.add`` before creating anything. The lease holds a
+pending marker for the target until ``begin_rebuild(target)`` returns. A second
+rebuild fails with ``RebuildInProgress`` and touches no index during that
+setup. Only after the lease is held does the library call
+``begin_rebuild(target)``, so the cleanup it performs cannot race another
+rebuild. Writers treat the pending marker as no active rebuild, so they write
+only to the live index while the target is being created; a write made before
+the source starts is read from the consumer's database. Once
+``begin_rebuild`` returns, the cache key holds the ``RebuildTarget``, whose
+generation is the lease owner, and writers dual-write. The lease TTL is five
 minutes and is refreshed with ``cache.touch`` between batches; when the key is
 gone the worker stops writing to the target, because a newer rebuild may have
 cleaned it up. Before ``commit_rebuild`` it reads the key and compares the stored
@@ -480,11 +485,8 @@ wins in the target. A delete followed by the source yielding the deleted
 document has the same effect. A writer can also read the lease just before an
 abort and then attempt the target write after the target is deleted: the live
 write succeeds and the target write raises, and the retry sees no lease and
-succeeds, so it is a spurious error rather than data loss. The lease is
-recorded before ``begin_rebuild`` creates the target, so a writer can also
-read the lease in that short window and attempt a target write before the
-target exists; that write raises, and the caller's retry succeeds. The window
-is bounded by the time between the source's read and its write to the target.
+succeeds, so it is a spurious error rather than data loss. The window is
+bounded by the time between the source's read and its write to the target.
 This matches the current
 ``content/search`` rebuild and the dual-write recipe Typesense documents for
 zero-downtime reindexing. A migration has no such window because its writers are
