@@ -372,9 +372,13 @@ OR. Negation, ranges and field-to-field comparisons are out of scope until a
 consumer needs one; adding it extends ``FilterTerm`` rather than the expression
 shape.
 
-``mint_credential`` takes a ``CredentialScope`` of tenant filters and an
-absolute ``expires_at`` as a timezone-aware ``datetime``, and returns a
-``SearchCredential``. The consumer API accepts a positive ``expires_in``
+``mint_credential`` takes a ``CredentialScope`` and an absolute ``expires_at``
+as a timezone-aware ``datetime``, and returns a ``SearchCredential``. A scope
+carries tenant filters or is explicitly whole-index with ``unrestricted=True``;
+an empty scope without that flag is rejected. Every filter field is checked
+against the registration's schema before the adapter sees it, the same way as
+for ``search`` and ``delete`` (declared and filterable, with ``id`` always
+allowed). The consumer API accepts a positive ``expires_in``
 lifetime as a ``timedelta``, defaulting to 30 minutes, computes ``expires_at``
 once at whole-second precision and passes it to the adapter. Credential issuance
 is derived locally (Meilisearch tenant tokens, Typesense scoped search keys), so

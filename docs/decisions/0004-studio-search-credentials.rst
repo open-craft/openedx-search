@@ -149,7 +149,7 @@ What the browser receives
 credential for each accessible index; an index with no grants is omitted. The
 browser picks its client from ``engine`` and refreshes the key with
 ``expires_at``. Credentials allow read-only direct engine queries only: the
-browser cannot write or mint another credential, per ADR 0001 Decision 7.
+browser cannot write or mint another credential.
 
 Indexes with no grants
 ======================
@@ -217,9 +217,6 @@ leave little room for a user with many grants.
 
 References
 **********
-
-.. _#11: https://github.com/openedx/openedx-search/issues/11
-.. _#12: https://github.com/openedx/openedx-search/issues/12
 
 * Issue ``openedx/openedx-search#11``, ADR for access ids or another way to
   grant restricted tenant tokens to end users -
