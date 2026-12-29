@@ -3,9 +3,21 @@
 A search library for the [Open edX](https://openedx.org) platform, supporting
 [Typesense](https://typesense.org) and [Meilisearch](https://www.meilisearch.com).
 
-**Status: experimental.** This repository is at the very start of its life and
-has no functionality yet. The intended scope, and the reasons for it, are laid
-out in [ADR 0001: Purpose of This Repo](docs/decisions/0001-purpose-of-this-repo.rst).
+**Status: experimental.** This repository contains the full implementation of
+the engine-neutral `openedx-search` library: use-case registration and schema
+declarations, document validation, write and query APIs, scoped credentials,
+index lifecycle and rebuild APIs, and Meilisearch and Typesense adapters. The
+intended scope, and the reasons for it, are laid out in [ADR 0001: Purpose of
+This Repo](docs/decisions/0001-purpose-of-this-repo.rst).
+
+## Installation
+
+```bash
+pip install openedx-search
+```
+
+The package requires Python 3.12 or later and Django. The test matrix covers
+Django 5.2 and 6.0.
 
 ## Development
 

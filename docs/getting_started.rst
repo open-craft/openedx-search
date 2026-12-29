@@ -1,6 +1,21 @@
 Getting Started
 ###############
 
+Installation
+************
+
+Install the released package from PyPI:
+
+.. code-block:: bash
+
+    $ pip install openedx-search
+
+The package requires Python 3.12 or later and Django. The test matrix covers
+Django 5.2 and 6.0.
+
+Development environment
+***********************
+
 This repository uses `uv`_ to manage its virtualenv and dependencies. Install
 it first, then from the repository root run:
 

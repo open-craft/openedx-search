@@ -45,6 +45,7 @@ dependencies = [
 Homepage = "https://github.com/openedx/openedx-search"
 Repository = "https://github.com/openedx/openedx-search"
 Issues = "https://github.com/openedx/openedx-search/issues"
+Changelog = "https://github.com/openedx/openedx-search/releases"
 
 [dependency-groups]
 # `>=0` here for the same reason as [project].dependencies above: Renovate
